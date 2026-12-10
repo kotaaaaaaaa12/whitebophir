@@ -131,14 +131,26 @@ test("chat replies persist with a send-time snapshot, flatten to the thread root
     });
     assert.equal(retry.id, reply.id);
     assert.equal((await readChatHistory("replies", config)).messages.length, 3);
-    assert.equal(await deleteChatMessage("replies", config, parent.id), true);
+    // An administrator deleting someone else's message soft-deletes it:
+    // the row stays as a placeholder instead of vanishing.
+    const deleted = await deleteChatMessage("replies", config, parent.id, {
+      author: "b".repeat(64),
+      isAdmin: true,
+    });
+    assert.deepEqual(deleted, { deletedBy: "admin" });
     assert.equal(await getChatMessage("replies", config, parent.id), null);
     const afterDelete = await readChatHistory("replies", config);
     assert.deepEqual(
       afterDelete.messages.map((entry) => entry.id),
-      [reply.id, nested.id],
+      [parent.id, reply.id, nested.id],
     );
-    const surviving = afterDelete.messages[0];
+    const placeholder = afterDelete.messages[0];
+    assert.ok(placeholder);
+    assert.equal(placeholder.deleted, true);
+    assert.equal(placeholder.deletedBy, "admin");
+    assert.equal(placeholder.text, "");
+    assert.equal(placeholder.name, "こた");
+    const surviving = afterDelete.messages[1];
     assert.ok(surviving);
     assert.equal(surviving.replyTo, parent.id);
     assert.equal(surviving.replyText, "p".repeat(CHAT_REPLY_SNAPSHOT_LENGTH));

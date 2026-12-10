@@ -9,12 +9,18 @@ const FORBIDDEN_CHARACTERS = /[\p{Cc}\u202a-\u202e\u2066-\u2069]/u;
 /**
  * A reply targets a top-level message only (single-level threads). replyTo is
  * the parent message id, or null/omitted for a top-level message.
- * @typedef {{id: number, name: string, text: string, sentAt: number, replyTo?: number | null, replyName?: string | null, replyText?: string | null}} ChatMessage */
+ * editedAt is the last edit time, or null/omitted when never edited.
+ * A soft-deleted message keeps its row with an empty text, deleted true and
+ * deletedBy "self" (its author deleted it) or "admin" (an administrator
+ * deleted it). own is true only for the viewing user's own messages; it is
+ * set by the server from the stored author hash and never stored.
+ * @typedef {{id: number, name: string, text: string, sentAt: number, replyTo?: number | null, replyName?: string | null, replyText?: string | null, editedAt?: number | null, deleted?: boolean, deletedBy?: "self" | "admin" | null, own?: boolean}} ChatMessage */
 /** @typedef {ChatMessage & {own?: boolean}} ChatLiveMessage */
 /** @typedef {{messages: ChatMessage[], nextBefore: number | null}} ChatPage */
 /** @typedef {{author: string, clientId: string, name: string, text: string, sentAt: number, replyTo?: number | null}} ChatInput */
 /** @typedef {{ok: true, message: ChatMessage} | {ok: false, error: string}} ChatSendResult */
-/** @typedef {{ok: true, id: number} | {ok: false, error: string}} ChatDeleteResult */
+/** @typedef {{ok: true, message: ChatMessage} | {ok: false, error: string}} ChatEditResult */
+/** @typedef {{ok: true, id: number, deletedBy: "self" | "admin"} | {ok: false, error: string}} ChatDeleteResult */
 /** @typedef {({ok: true, canDelete?: boolean} & ChatPage) | {ok: false, error: string}} ChatHistoryResult */
 
 /** @param {unknown} value @returns {string | null} */
@@ -83,6 +89,13 @@ export function validChatInput(value) {
 export function validChatMessage(value) {
   if (!value || typeof value !== "object") return false;
   const message = /** @type {Partial<ChatMessage>} */ (value);
+  // A soft-deleted message carries an empty text; every other message must
+  // pass the same text check as a new send.
+  const textOk =
+    message.deleted === true
+      ? message.text === ""
+      : typeof message.text === "string" &&
+        normalizeChatText(message.text) === message.text;
   return (
     Number.isSafeInteger(message.id) &&
     Number(message.id) > 0 &&
@@ -90,9 +103,19 @@ export function validChatMessage(value) {
     message.name.length > 0 &&
     message.name.length <= 160 &&
     !FORBIDDEN_CHARACTERS.test(message.name) &&
-    typeof message.text === "string" &&
-    normalizeChatText(message.text) === message.text &&
+    textOk &&
     validChatReplyTo(message.replyTo) &&
+    (message.editedAt === undefined ||
+      message.editedAt === null ||
+      (Number.isSafeInteger(message.editedAt) &&
+        Number(message.editedAt) > 0 &&
+        Number(message.editedAt) <= 8_640_000_000_000_000)) &&
+    (message.deleted === undefined || typeof message.deleted === "boolean") &&
+    (message.deletedBy === undefined ||
+      message.deletedBy === null ||
+      message.deletedBy === "self" ||
+      message.deletedBy === "admin") &&
+    (message.own === undefined || typeof message.own === "boolean") &&
     (message.replyName === undefined ||
       message.replyName === null ||
       (typeof message.replyName === "string" &&

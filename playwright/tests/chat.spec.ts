@@ -700,7 +700,7 @@ adminChatTest(
 );
 
 adminChatTest(
-  "only administrators see the right-side trash control and deletion clears peers, stale history replies and persisted reloads",
+  "administrators see the trash control on others' messages and deletion leaves a placeholder on peers, stale history replies and persisted reloads",
   async ({ boardPage, page, browser, server }, testInfo) => {
     await boardPage.gotoBoard("chat-delete-browser");
     await boardPage.waitForSocketConnected();
@@ -716,7 +716,9 @@ adminChatTest(
         .fill("a peer message to remove");
       await peerPage.locator("#boardChatInput").press("Enter");
       await expect(peerPage.locator("#boardChatPanel li")).toHaveCount(1);
-      await expect(peerPage.locator(".board-chat-delete")).toHaveCount(0);
+      // The peer owns the message, so they see their own trash control;
+      // the admin sees it too because they can delete anyone's message.
+      await expect(peerPage.locator(".board-chat-delete")).toHaveCount(1);
       const login = await page.request.post(`${server.serverUrl}/api/admin`, {
         headers: { "x-wbo-admin": "1" },
         data: { password: "chat-browser-password" },
@@ -774,21 +776,31 @@ adminChatTest(
       await dialog
         .getByRole("button", { name: "Delete message", exact: true })
         .tap();
-      await expect(page.locator("#boardChatPanel li")).toHaveCount(0);
+      await expect(page.locator("#boardChatPanel li")).toHaveCount(1);
+      // Soft-delete: the row stays as a placeholder on both pages.
       await expect(
-        peerPage.locator("#boardChatPanel [role=status]"),
-      ).toContainText("No messages yet");
+        page.locator("#boardChatPanel .board-chat-deleted-text"),
+      ).toHaveText("Deleted by an administrator.");
+      // The peer's history is still held, so its list is empty until the
+      // held page arrives; the placeholder is asserted after the release.
+      await expect(peerPage.locator("#boardChatPanel li")).toHaveCount(0);
       await peerPage.evaluate(() =>
         document.dispatchEvent(new Event("test:release-history")),
       );
-      await expect(peerPage.locator("#boardChatPanel li")).toHaveCount(0);
+      await expect(peerPage.locator("#boardChatPanel li")).toHaveCount(1);
+      await expect(
+        peerPage.locator("#boardChatPanel .board-chat-deleted-text"),
+      ).toHaveText("Deleted by an administrator.");
       await peerPage.reload();
       await peer.waitForSocketConnected();
       await peerPage.locator("#boardChatToggle").click();
       await expect(
         peerPage.locator("#boardChatPanel [role=status]"),
-      ).toContainText("No messages yet");
-      await expect(peerPage.locator("#boardChatPanel li")).toHaveCount(0);
+      ).toBeEmpty();
+      await expect(peerPage.locator("#boardChatPanel li")).toHaveCount(1);
+      await expect(
+        peerPage.locator("#boardChatPanel .board-chat-deleted-text"),
+      ).toHaveText("Deleted by an administrator.");
     } finally {
       await peerContext.close();
     }
@@ -826,7 +838,12 @@ adminChatTest(
     await dialog
       .getByRole("button", { name: "Delete message", exact: true })
       .tap();
-    await expect(panel.locator("li")).toHaveCount(1);
+    await expect(panel.locator("li")).toHaveCount(2);
+    // The deleted parent stays as a placeholder above its reply; the
+    // admin deleted their own message here, so it reads as self-deleted.
+    await expect(
+      panel.locator("li").first().locator(".board-chat-deleted-text"),
+    ).toHaveText("This message was deleted.");
     const replyRow = panel.locator("li.board-chat-message-reply");
     await expect(replyRow).toHaveCount(1);
     await expect(replyRow.locator("p")).toHaveText("reply that stays");
@@ -836,7 +853,10 @@ adminChatTest(
     await page.reload();
     await boardPage.waitForSocketConnected();
     await page.locator("#boardChatToggle").tap();
-    await expect(panel.locator("li")).toHaveCount(1);
+    await expect(panel.locator("li")).toHaveCount(2);
+    await expect(
+      panel.locator("li").first().locator(".board-chat-deleted-text"),
+    ).toHaveText("This message was deleted.");
     await expect(panel.locator(".board-chat-quote")).toContainText(
       "Deleted message",
     );
@@ -874,17 +894,197 @@ adminChatTest(
     await dialog
       .getByRole("button", { name: "Delete message", exact: true })
       .tap();
-    await expect(panel.locator("li")).toHaveCount(1);
+    await expect(panel.locator("li")).toHaveCount(2);
+    await expect(
+      panel.locator("li").first().locator(".board-chat-deleted-text"),
+    ).toHaveText("This message was deleted.");
     const quote = panel.locator(".board-chat-quote");
     await expect(quote).toContainText("Deleted message");
     await expect(quote).toBeDisabled();
     await expect(quote).toHaveAttribute("aria-disabled", "true");
     // Even a forced tap on the disabled quote jumps nowhere.
     await quote.click({ force: true });
-    await expect(panel.locator("li")).toHaveCount(1);
+    await expect(panel.locator("li")).toHaveCount(2);
     await expect(panel.locator('[role="status"]')).toBeEmpty();
   },
 );
+
+test.describe("own chat message edit and delete", () => {
+  test("own chat messages can be edited inline and the edit survives reload", async ({
+    boardPage,
+    page,
+    browser,
+    server,
+  }) => {
+    await boardPage.gotoBoard("chat-edit-own");
+    await boardPage.waitForSocketConnected();
+    const peerContext = await browser.newContext();
+    try {
+      const peerPage = await peerContext.newPage();
+      const peer = createBoardPage(peerPage, server);
+      await peer.gotoBoard("chat-edit-own");
+      await peer.waitForSocketConnected();
+      await peerPage.locator("#boardChatToggle").click();
+      await page.locator("#boardChatToggle").tap();
+      const panel = page.locator("#boardChatPanel");
+      const input = page.locator("#boardChatInput");
+      await input.fill("original text");
+      await input.press("Enter");
+      await expect(panel.locator("li")).toHaveCount(1);
+      // The peer's copy of the message has no edit button.
+      await expect(
+        peerPage.locator("#boardChatPanel .board-chat-edit"),
+      ).toHaveCount(0);
+      await panel.locator(".board-chat-edit").click();
+      const editor = panel.locator(".board-chat-editor textarea");
+      await expect(editor).toHaveValue("original text");
+      await editor.fill("edited text");
+      await editor.press("Enter");
+      await expect(panel.locator("li p")).toHaveText("edited text");
+      await expect(panel.locator(".board-chat-edited")).toHaveText("(edited)");
+      await expect(peerPage.locator("#boardChatPanel li p")).toHaveText(
+        "edited text",
+      );
+      await expect(
+        peerPage.locator("#boardChatPanel .board-chat-edited"),
+      ).toHaveText("(edited)");
+      // Escape cancels an edit in progress without changing the text.
+      await panel.locator(".board-chat-edit").click();
+      await expect(editor).toHaveValue("edited text");
+      await editor.fill("discarded change");
+      await editor.press("Escape");
+      await expect(panel.locator("li p")).toHaveText("edited text");
+      await expect(panel.locator(".board-chat-editor")).toHaveCount(0);
+      await page.reload();
+      await boardPage.waitForSocketConnected();
+      await page.locator("#boardChatToggle").tap();
+      await expect(panel.locator("li p")).toHaveText("edited text");
+      await expect(panel.locator(".board-chat-edited")).toHaveText("(edited)");
+    } finally {
+      await peerContext.close();
+    }
+  });
+
+  test("own chat messages can be deleted and stay as a placeholder for everyone", async ({
+    boardPage,
+    page,
+    browser,
+    server,
+  }) => {
+    await boardPage.gotoBoard("chat-delete-own");
+    await boardPage.waitForSocketConnected();
+    const peerContext = await browser.newContext();
+    try {
+      const peerPage = await peerContext.newPage();
+      const peer = createBoardPage(peerPage, server);
+      await peer.gotoBoard("chat-delete-own");
+      await peer.waitForSocketConnected();
+      await peerPage.locator("#boardChatToggle").click();
+      await page.locator("#boardChatToggle").tap();
+      const panel = page.locator("#boardChatPanel");
+      const input = page.locator("#boardChatInput");
+      await input.fill("message to remove");
+      await input.press("Enter");
+      await expect(panel.locator("li")).toHaveCount(1);
+      // A non-admin sees the trash control on their own messages only.
+      await expect(panel.locator(".board-chat-delete")).toHaveCount(1);
+      await expect(
+        peerPage.locator("#boardChatPanel .board-chat-delete"),
+      ).toHaveCount(0);
+      await panel.locator(".board-chat-delete").tap();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toContainText("message to remove");
+      await dialog
+        .getByRole("button", { name: "Delete message", exact: true })
+        .tap();
+      await expect(panel.locator("li")).toHaveCount(1);
+      await expect(panel.locator(".board-chat-deleted-text")).toHaveText(
+        "This message was deleted.",
+      );
+      // A deleted row has no reply, edit or delete buttons.
+      await expect(panel.locator(".board-chat-delete")).toHaveCount(0);
+      await expect(panel.locator(".board-chat-edit")).toHaveCount(0);
+      await expect(panel.locator(".board-chat-reply")).toHaveCount(0);
+      await expect(peerPage.locator("#boardChatPanel li")).toHaveCount(1);
+      await expect(
+        peerPage.locator("#boardChatPanel .board-chat-deleted-text"),
+      ).toHaveText("This message was deleted.");
+      await page.reload();
+      await boardPage.waitForSocketConnected();
+      await page.locator("#boardChatToggle").tap();
+      await expect(panel.locator("li")).toHaveCount(1);
+      await expect(panel.locator(".board-chat-deleted-text")).toHaveText(
+        "This message was deleted.",
+      );
+    } finally {
+      await peerContext.close();
+    }
+  });
+
+  test("editing or deleting someone else's chat message is rejected server-side", async ({
+    boardPage,
+    page,
+    browser,
+    server,
+  }) => {
+    await boardPage.gotoBoard("chat-edit-forbidden");
+    await boardPage.waitForSocketConnected();
+    const peerContext = await browser.newContext();
+    try {
+      const peerPage = await peerContext.newPage();
+      const peer = createBoardPage(peerPage, server);
+      await peer.gotoBoard("chat-edit-forbidden");
+      await peer.waitForSocketConnected();
+      await peerPage.locator("#boardChatToggle").click();
+      const sent = await peerPage.evaluate(async () => {
+        const socket = window.WBOApp.connection.socket;
+        if (!socket) throw new Error("Missing socket");
+        return await new Promise<
+          import("../../client-data/js/chat_protocol.js").ChatSendResult
+        >((resolve) =>
+          socket.emit(
+            "chat_send",
+            { text: "not yours", clientId: crypto.randomUUID() },
+            resolve,
+          ),
+        );
+      });
+      if (!sent.ok) throw new Error("Send failed");
+      const messageId = sent.message.id;
+      await page.locator("#boardChatToggle").tap();
+      const panel = page.locator("#boardChatPanel");
+      await expect(panel.locator("li")).toHaveCount(1);
+      // Someone else's message shows neither edit nor delete controls.
+      await expect(panel.locator(".board-chat-edit")).toHaveCount(0);
+      await expect(panel.locator(".board-chat-delete")).toHaveCount(0);
+      // A forged socket edit/delete for that message is rejected.
+      const edit = await page.evaluate(async (id) => {
+        const socket = window.WBOApp.connection.socket;
+        if (!socket) throw new Error("Missing socket");
+        return await new Promise<
+          import("../../client-data/js/chat_protocol.js").ChatEditResult
+        >((resolve) =>
+          socket.emit("chat_edit", { id, text: "forged edit" }, resolve),
+        );
+      }, messageId);
+      expect(edit).toEqual({ ok: false, error: "chat_edit_forbidden" });
+      const del = await page.evaluate(async (id) => {
+        const socket = window.WBOApp.connection.socket;
+        if (!socket) throw new Error("Missing socket");
+        return await new Promise<
+          import("../../client-data/js/chat_protocol.js").ChatDeleteResult
+        >((resolve) => socket.emit("chat_delete", { id }, resolve));
+      }, messageId);
+      expect(del).toEqual({ ok: false, error: "chat_delete_forbidden" });
+      await expect(panel.locator("li p")).toHaveText("not yours");
+      await expect(peerPage.locator("#boardChatPanel li p")).toHaveText(
+        "not yours",
+      );
+    } finally {
+      await peerContext.close();
+    }
+  });
+});
 
 test.describe("live unread badge", () => {
   adminChatTest(
@@ -965,7 +1165,12 @@ test.describe("live unread badge", () => {
         }, last.message.id);
         await expect(badge).toBeHidden();
         await toggle.tap();
-        await expect(page.locator("#boardChatPanel li")).toHaveCount(3);
+        // The deleted message stays as a placeholder row; the peer
+        // deleted their own message, so it reads as self-deleted.
+        await expect(page.locator("#boardChatPanel li")).toHaveCount(4);
+        await expect(
+          page.locator("#boardChatPanel .board-chat-deleted-text"),
+        ).toHaveText("This message was deleted.");
         await toggle.tap();
         await expect(badge).toBeHidden();
       } finally {

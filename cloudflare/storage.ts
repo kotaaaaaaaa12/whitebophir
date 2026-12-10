@@ -4,10 +4,18 @@ import { decodeAndValidateBoardName } from "../client-data/js/board_name.js";
 import {
   CHAT_PAGE_SIZE,
   type ChatMessage,
+  normalizeChatText,
   truncateChatReplyText,
   validChatCursor,
   validChatInput,
 } from "../client-data/js/chat_protocol.js";
+
+// Rows read back from the DO SQL store: `deleted_at IS NOT NULL` comes
+// back as 0/1, not a boolean, so selects type it numeric and each handler
+// coerces it to the boolean the ChatMessage wire shape requires.
+type ChatMessageRow = Omit<ChatMessage, "deleted" | "own"> & {
+  deleted: number;
+};
 
 interface Entry {
   seq: number;
@@ -74,6 +82,7 @@ export class WhiteboardStorage extends DurableObject<Env> {
       author TEXT NOT NULL, client_id TEXT NOT NULL,
       name TEXT NOT NULL, text TEXT NOT NULL, sentAt INTEGER NOT NULL,
       reply_to INTEGER, reply_name TEXT, reply_text TEXT,
+      edited_at INTEGER, deleted_at INTEGER, deleted_by TEXT,
       UNIQUE(board, author, client_id)
     ); CREATE INDEX IF NOT EXISTS chat_board_id ON chat_messages(board, id
     ); CREATE TABLE IF NOT EXISTS chat_deleted (
@@ -88,8 +97,8 @@ export class WhiteboardStorage extends DurableObject<Env> {
       seq INTEGER NOT NULL, entry TEXT NOT NULL,
       PRIMARY KEY(board, checkpoint, through_seq, seq)
     );`);
-    // Migrate Durable Object databases created before the reply columns
-    // shipped; CREATE TABLE IF NOT EXISTS alone cannot add them.
+    // Migrate Durable Object databases created before the reply / edit
+    // columns shipped; CREATE TABLE IF NOT EXISTS alone cannot add them.
     const chatColumns = new Set(
       this.ctx.storage.sql
         .exec<{ name: string }>("PRAGMA table_info(chat_messages)")
@@ -100,6 +109,9 @@ export class WhiteboardStorage extends DurableObject<Env> {
       ["reply_to", "INTEGER"],
       ["reply_name", "TEXT"],
       ["reply_text", "TEXT"],
+      ["edited_at", "INTEGER"],
+      ["deleted_at", "INTEGER"],
+      ["deleted_by", "TEXT"],
     ] as const)
       if (!chatColumns.has(column))
         this.ctx.storage.sql.exec(
@@ -243,15 +255,31 @@ export class WhiteboardStorage extends DurableObject<Env> {
         );
         if (!validChatCursor(before))
           return new Response("Invalid chat cursor", { status: 400 });
+        // The server passes its viewer's author hash (never shown to a
+        // client) so each row can carry an `own` flag; the hash itself is
+        // stripped before the response leaves this internal endpoint.
+        const authorHash = url.searchParams.get("author") || undefined;
         const rows = this.ctx.storage.sql
-          .exec<ChatMessage>(
-            "SELECT id, name, text, sentAt, reply_to AS replyTo, reply_name AS replyName, reply_text AS replyText FROM chat_messages WHERE board = ? AND id < ? ORDER BY id DESC LIMIT ?",
+          .exec<ChatMessageRow & { author?: string }>(
+            `SELECT id, name, text, sentAt, reply_to AS replyTo, reply_name AS replyName, reply_text AS replyText, edited_at AS editedAt, deleted_at IS NOT NULL AS deleted, deleted_by AS deletedBy${authorHash === undefined ? "" : ", author"} FROM chat_messages WHERE board = ? AND id < ? ORDER BY id DESC LIMIT ?`,
             name,
             before,
             CHAT_PAGE_SIZE + 1,
           )
           .toArray();
-        const messages = rows.slice(0, CHAT_PAGE_SIZE).reverse();
+        const messages = rows
+          .slice(0, CHAT_PAGE_SIZE)
+          .reverse()
+          .map((row) => {
+            const { author, ...message } = row;
+            return {
+              ...message,
+              deleted: Boolean(message.deleted),
+              ...(authorHash === undefined
+                ? {}
+                : { own: author === authorHash }),
+            };
+          });
         return Response.json({
           messages,
           nextBefore:
@@ -298,7 +326,7 @@ export class WhiteboardStorage extends DurableObject<Env> {
                 text: string;
                 replyTo: number | null;
               }>(
-                "SELECT id, name, text, reply_to AS replyTo FROM chat_messages WHERE board = ? AND id = ?",
+                "SELECT id, name, text, reply_to AS replyTo FROM chat_messages WHERE board = ? AND id = ? AND deleted_at IS NULL",
                 name,
                 id,
               )
@@ -327,46 +355,132 @@ export class WhiteboardStorage extends DurableObject<Env> {
             reply?.replyText ?? null,
           );
           return this.ctx.storage.sql
-            .exec<ChatMessage>(
-              "SELECT id, name, text, sentAt, reply_to AS replyTo, reply_name AS replyName, reply_text AS replyText FROM chat_messages WHERE board = ? AND author = ? AND client_id = ?",
+            .exec<ChatMessageRow>(
+              "SELECT id, name, text, sentAt, reply_to AS replyTo, reply_name AS replyName, reply_text AS replyText, edited_at AS editedAt, deleted_at IS NOT NULL AS deleted, deleted_by AS deletedBy FROM chat_messages WHERE board = ? AND author = ? AND client_id = ?",
               name,
               input.author,
               input.clientId,
             )
             .toArray()[0];
         });
-        return Response.json(message);
+        return Response.json(
+          message && { ...message, deleted: Boolean(message.deleted) },
+        );
+      }
+      if (request.method === "PUT") {
+        // Edit a message's text. Only the author may edit, and only while
+        // the message is not deleted. Returns the updated message, or null
+        // when the message is unknown, deleted, or written by someone else.
+        let input: unknown;
+        try {
+          input = await boundedJson(request, 16_384);
+        } catch {
+          return new Response("Invalid chat body", { status: 400 });
+        }
+        const edit = input as {
+          id?: unknown;
+          text?: unknown;
+          author?: unknown;
+        };
+        if (
+          !validChatCursor(edit.id) ||
+          typeof edit.text !== "string" ||
+          typeof edit.author !== "string" ||
+          !/^[0-9a-f]{64}$/.test(edit.author)
+        )
+          return new Response("Invalid chat body", { status: 400 });
+        const text = normalizeChatText(edit.text);
+        if (text === null)
+          return new Response("Invalid chat body", { status: 400 });
+        if (this.lifecycle(name)?.deleted)
+          return new Response("Board deleted", { status: 410 });
+        const updated = this.ctx.storage.transactionSync(() => {
+          // Check authorship and deleted state first: the UPDATE below
+          // only touches the author's own live rows, but the SELECT
+          // after it must not leak another author's message back.
+          const existing = this.ctx.storage.sql
+            .exec<{ author: string; deleted_at: number | null }>(
+              "SELECT author, deleted_at FROM chat_messages WHERE board = ? AND id = ?",
+              name,
+              edit.id,
+            )
+            .toArray()[0];
+          if (!existing || existing.deleted_at !== null) return null;
+          if (existing.author !== edit.author) return null;
+          this.ctx.storage.sql.exec(
+            "UPDATE chat_messages SET text = ?, edited_at = ? WHERE board = ? AND id = ? AND author = ? AND deleted_at IS NULL",
+            text,
+            Date.now(),
+            name,
+            edit.id,
+            edit.author,
+          );
+          const row = this.ctx.storage.sql
+            .exec<ChatMessageRow>(
+              "SELECT id, name, text, sentAt, reply_to AS replyTo, reply_name AS replyName, reply_text AS replyText, edited_at AS editedAt, deleted_at IS NOT NULL AS deleted, deleted_by AS deletedBy FROM chat_messages WHERE board = ? AND id = ?",
+              name,
+              edit.id,
+            )
+            .toArray()[0];
+          if (!row) return null;
+          return { ...row, deleted: Boolean(row.deleted) };
+        });
+        return Response.json(updated);
       }
       if (request.method === "DELETE") {
         const id = Number(url.searchParams.get("id"));
-        if (!validChatCursor(id))
+        const author = url.searchParams.get("author") || "";
+        const isAdmin = url.searchParams.get("admin") === "1";
+        if (!validChatCursor(id) || !/^[0-9a-f]{64}$/.test(author))
           return new Response("Invalid chat ID", { status: 400 });
-        const removed = this.ctx.storage.transactionSync(() => {
-          if (
-            this.ctx.storage.sql
-              .exec(
-                "SELECT id FROM chat_deleted WHERE board = ? AND id = ?",
-                name,
-                id,
-              )
-              .toArray().length
-          )
-            return true;
-          this.ctx.storage.sql.exec(
-            "INSERT INTO chat_deleted (board, id, author, client_id) SELECT board, id, author, client_id FROM chat_messages WHERE board = ? AND id = ?",
-            name,
-            id,
-          );
-          const result = this.ctx.storage.sql
-            .exec(
-              "DELETE FROM chat_messages WHERE board = ? AND id = ? RETURNING id",
+        // Soft-delete: the row stays with an empty text so history renders
+        // a placeholder. deletedBy is "self" when the author deletes their
+        // own message, "admin" when an administrator deletes someone
+        // else's. Repeating a delete reports the original deleter.
+        const result = this.ctx.storage.transactionSync(() => {
+          const row = this.ctx.storage.sql
+            .exec<{
+              author: string;
+              deleted_at: number | null;
+              deleted_by: string | null;
+            }>(
+              "SELECT author, deleted_at, deleted_by FROM chat_messages WHERE board = ? AND id = ?",
               name,
               id,
             )
-            .toArray();
-          return result.length === 1;
+            .toArray()[0];
+          if (!row) {
+            if (
+              this.ctx.storage.sql
+                .exec(
+                  "SELECT id FROM chat_deleted WHERE board = ? AND id = ?",
+                  name,
+                  id,
+                )
+                .toArray().length
+            )
+              return { deletedBy: "admin" as const };
+            return null;
+          }
+          if (row.deleted_at !== null)
+            return { deletedBy: row.deleted_by as "self" | "admin" };
+          if (!isAdmin && row.author !== author) return null;
+          const deletedBy = row.author === author ? "self" : "admin";
+          this.ctx.storage.sql.exec(
+            "INSERT OR IGNORE INTO chat_deleted (board, id, author, client_id) SELECT board, id, author, client_id FROM chat_messages WHERE board = ? AND id = ?",
+            name,
+            id,
+          );
+          this.ctx.storage.sql.exec(
+            "UPDATE chat_messages SET text = '', deleted_at = ?, deleted_by = ? WHERE board = ? AND id = ? AND deleted_at IS NULL",
+            Date.now(),
+            deletedBy,
+            name,
+            id,
+          );
+          return { deletedBy };
         });
-        return Response.json(removed);
+        return Response.json(result);
       }
       return new Response("Method not allowed", { status: 405 });
     }

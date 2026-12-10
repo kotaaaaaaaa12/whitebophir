@@ -395,15 +395,14 @@ Board chat is a flat message list with single-level reply threads, served
 over separate Socket.IO events — not the board `broadcast` channel. Events
 live in [socket_events.js](./client-data/js/socket_events.js):
 `CHAT_HISTORY` (paged, 50 messages per page, `before` cursor),
-`CHAT_SEND`, `CHAT_DELETE`, `CHAT_DELETED`, and `CHAT_MESSAGE`. The client
+`CHAT_SEND`, `CHAT_EDIT`, `CHAT_DELETE`, `CHAT_DELETED`, and `CHAT_MESSAGE`. The client
 panel is [board_chat.js](./client-data/js/board_chat.js); the shared wire
 shape and validation are in
 [chat_protocol.js](./client-data/js/chat_protocol.js) (`ChatMessage`,
 `ChatInput`, `CHAT_PAGE_SIZE = 50`, `CHAT_MAX_LENGTH = 1000`).
 Server handlers are in [chat.mjs](./server/socket/chat.mjs): sends are rate
-limited to 5 per 10s per IP, history to 20, deletes to 20, and only
-administrators can delete. A retry of the same `clientId` returns the same
-stored message id.
+limited to 5 per 10s per IP, edits to 5, history to 20, deletes to 20.
+A retry of the same `clientId` returns the same stored message id.
 
 Persistence is [chat_store.mjs](./server/persistence/chat_store.mjs): one
 SQLite file per board (`board-<name>.chat.sqlite`) with a `messages` table
@@ -447,10 +446,36 @@ files or Durable Object databases. Both stores run an explicit idempotent
 migration guarded by `PRAGMA table_info` that `ALTER TABLE … ADD COLUMN`
 each missing `reply_to` / `reply_name` / `reply_text` column.
 
-Deleting a parent never cascade-deletes its replies: only administrators can
-delete, and the delete removes just that row (recorded in
-`deleted_messages` / `chat_deleted`). Replies stay in place and render with
-their snapshot plus a deleted-parent marker.
+Deleting a parent never cascade-deletes its replies: the delete only
+soft-deletes that row (recorded in `deleted_messages` / `chat_deleted`).
+Replies stay in place and render with their snapshot plus a deleted-parent marker.
+
+Editing and deleting your own messages: any viewer may edit or delete their
+own chat messages; deleting someone else's message still needs an
+administrator, and administrators cannot edit other users' messages.
+Authorship is checked server-side in [chat.mjs](./server/socket/chat.mjs)
+against the stored author hash (`sha256(userSecret or IP)`, the same hash
+`handleChatSend` stores) — the client only decides which buttons to show.
+`CHAT_EDIT` carries `{id, text}` and is validated with `normalizeChatText`;
+a successful edit is broadcast as an ordinary `CHAT_MESSAGE` (receivers
+upsert it by id) with `editedAt` set, while `sentAt`, the reply target and
+the quote snapshot stay untouched, so replies keep the frozen quote.
+The history response marks each row with `own` (computed server-side from
+the author hash, never the hash itself), which is what makes the edit and
+delete buttons appear on the viewer's own messages after a reload.
+
+Deletes are soft deletes: the row stays in `messages` with its text cleared
+and `deleted_at` / `deleted_by` set (`"self"` when the author deletes their
+own message, `"admin"` when an administrator deletes someone else's), so
+history renders a placeholder row instead of the message vanishing —
+`chat_deleted_by_author` ("This message was deleted.") or
+`chat_deleted_by_admin` ("Deleted by an administrator."). `CHAT_DELETED`
+carries `{id, deletedBy}` so live clients and reloads render the same
+placeholder; repeating a delete reports the original deleter. The
+`deleted_messages` tombstone is kept so a delayed retry of the same send
+nonce still cannot resurrect a message. New columns (`edited_at`,
+`deleted_at`, `deleted_by`) were added with the same PRAGMA-guarded
+`ALTER TABLE` migration in both stores as the reply columns.
 
 ## persisted board file format
 

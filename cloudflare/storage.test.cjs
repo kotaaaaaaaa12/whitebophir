@@ -931,6 +931,9 @@ test("chat history survives storage restarts, isolates boards, paginates without
     const firstInput = input("message 0");
     const first = await (await post("chat-a", firstInput)).json();
     assert.deepEqual(Object.keys(first).sort(), [
+      "deleted",
+      "deletedBy",
+      "editedAt",
       "id",
       "name",
       "replyName",
@@ -939,6 +942,8 @@ test("chat history survives storage restarts, isolates boards, paginates without
       "sentAt",
       "text",
     ]);
+    assert.equal(first.deleted, false);
+    assert.equal(first.editedAt, null);
     const replyInput = input("reply to message 0");
     const reply = await (
       await post("chat-a", { ...replyInput, replyTo: first.id })
@@ -946,11 +951,60 @@ test("chat history survives storage restarts, isolates boards, paginates without
     assert.equal(reply.replyTo, first.id);
     assert.equal(reply.replyName, "こた");
     assert.equal(reply.replyText, "message 0");
+    // Editing updates the text and stamps editedAt; the reply target and
+    // its frozen quote snapshot are untouched. Only the author may edit.
+    const put = (board, value) =>
+      storage.dispatchFetch(`http://wbo.storage/chat/${board}`, {
+        method: "PUT",
+        body: JSON.stringify(value),
+      });
+    const editedReply = await (
+      await put("chat-a", {
+        id: reply.id,
+        text: "reply, edited",
+        author: "a".repeat(64),
+      })
+    ).json();
+    assert.equal(editedReply.text, "reply, edited");
+    assert.ok(editedReply.editedAt);
+    assert.equal(editedReply.replyTo, first.id);
+    assert.equal(editedReply.replyText, "message 0");
+    assert.equal(
+      await (
+        await put("chat-a", {
+          id: reply.id,
+          text: "not yours",
+          author: "b".repeat(64),
+        })
+      ).json(),
+      null,
+    );
+    assert.equal(
+      (
+        await put("chat-a", {
+          id: reply.id,
+          text: "\u0000",
+          author: "a".repeat(64),
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      await (
+        await put("chat-a", {
+          id: 99999,
+          text: "ghost",
+          author: "a".repeat(64),
+        })
+      ).json(),
+      null,
+    );
+    // A retry of the same nonce returns the stored row, including its edit.
     assert.deepEqual(
       await (
         await post("chat-a", { ...replyInput, text: "retry changed" })
       ).json(),
-      reply,
+      editedReply,
     );
     for (let i = 1; i < 103; i++)
       assert.equal((await post("chat-a", input(`message ${i}`))).status, 200);
@@ -1008,7 +1062,7 @@ test("chat history survives storage restarts, isolates boards, paginates without
     assert.equal(oldest.messages[0].text, "message 0");
     assert.deepEqual(
       oldest.messages.find((m) => m.id === reply.id),
-      reply,
+      editedReply,
     );
     assert.equal((await get("chat-b")).messages[0].text, "another board");
     assert.deepEqual(
@@ -1082,10 +1136,13 @@ test("chat message deletion survives restart, removes content, is scoped by boar
       method: "POST",
       body: JSON.stringify(value),
     });
-  const remove = (board, id) =>
-    storage.dispatchFetch(`http://wbo.storage/chat/${board}?id=${id}`, {
-      method: "DELETE",
-    });
+  // Soft-delete takes the caller's author hash and admin flag: the store
+  // reports who deleted the message instead of a bare boolean.
+  const remove = (board, id, author = "a".repeat(64), admin = 0) =>
+    storage.dispatchFetch(
+      `http://wbo.storage/chat/${board}?id=${id}&author=${author}&admin=${admin}`,
+      { method: "DELETE" },
+    );
   try {
     const message = await (await post("chat-delete-a", input)).json();
     const other = await (
@@ -1102,8 +1159,21 @@ test("chat message deletion survives restart, removes content, is scoped by boar
     assert.equal(reply.replyTo, message.id);
     assert.equal(reply.replyName, "Peer");
     assert.equal(reply.replyText, "remove this body");
-    assert.equal(await (await remove("chat-delete-a", other.id)).json(), false);
+    assert.equal(await (await remove("chat-delete-a", other.id)).json(), null);
     assert.equal((await remove("chat-delete-a", "bad")).status, 400);
+    // A non-admin cannot delete someone else's message.
+    assert.equal(
+      await (
+        await remove("chat-delete-a", message.id, "b".repeat(64), 0)
+      ).json(),
+      null,
+    );
+    // An administrator deleting someone else's message reports "admin".
+    // (The deleter's author hash differs from the message author's.)
+    assert.deepEqual(
+      await (await remove("chat-delete-b", other.id, "c".repeat(64), 1)).json(),
+      { deletedBy: "admin" },
+    );
     let finish;
     const body = new ReadableStream({
       start(controller) {
@@ -1128,39 +1198,44 @@ test("chat message deletion survives restart, removes content, is scoped by boar
     await storage.dispatchFetch("http://wbo.storage/__test/body-started", {
       signal: AbortSignal.timeout(5000),
     });
-    assert.equal(
-      await (await remove("chat-delete-a", message.id)).json(),
-      true,
-    );
+    assert.deepEqual(await (await remove("chat-delete-a", message.id)).json(), {
+      deletedBy: "self",
+    });
     finish();
     assert.equal((await delayed).status, 409);
-    assert.equal(
-      await (await remove("chat-delete-a", message.id)).json(),
-      true,
-    );
+    assert.deepEqual(await (await remove("chat-delete-a", message.id)).json(), {
+      deletedBy: "self",
+    });
     await storage.dispose();
     storage = await createStorage(dir);
     assert.equal((await post("chat-delete-a", input)).status, 409);
     // Deleting the parent never cascade-deletes its replies: the reply
-    // stays, with the snapshot of the removed parent.
+    // stays, with the snapshot of the removed parent, and the deleted
+    // parent stays as a placeholder row.
     const remaining = (
       await (
         await storage.dispatchFetch("http://wbo.storage/chat/chat-delete-a")
       ).json()
     ).messages;
-    assert.equal(remaining.length, 1);
-    assert.equal(remaining[0].text, "reply survives");
-    assert.equal(remaining[0].replyTo, message.id);
-    assert.equal(remaining[0].replyName, "Peer");
-    assert.equal(remaining[0].replyText, "remove this body");
-    assert.equal(
-      (
-        await (
-          await storage.dispatchFetch("http://wbo.storage/chat/chat-delete-b")
-        ).json()
-      ).messages[0].text,
-      "keep",
-    );
+    assert.equal(remaining.length, 2);
+    assert.equal(remaining[0].id, message.id);
+    assert.equal(remaining[0].deleted, true);
+    assert.equal(remaining[0].deletedBy, "self");
+    assert.equal(remaining[0].text, "");
+    assert.equal(remaining[1].text, "reply survives");
+    assert.equal(remaining[1].replyTo, message.id);
+    assert.equal(remaining[1].replyName, "Peer");
+    assert.equal(remaining[1].replyText, "remove this body");
+    // The other board's message was admin-deleted earlier in this test.
+    const otherBoard = (
+      await (
+        await storage.dispatchFetch("http://wbo.storage/chat/chat-delete-b")
+      ).json()
+    ).messages;
+    assert.equal(otherBoard.length, 1);
+    assert.equal(otherBoard[0].deleted, true);
+    assert.equal(otherBoard[0].deletedBy, "admin");
+    assert.equal(otherBoard[0].text, "");
     assert.equal(
       (
         await storage.dispatchFetch(

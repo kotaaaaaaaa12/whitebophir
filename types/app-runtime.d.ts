@@ -392,7 +392,7 @@ export type UserReportedPayload = {
 };
 
 export type ClientSocketIncomingEventMap = {
-  [SocketEvents.CHAT_DELETED]: { id: number };
+  [SocketEvents.CHAT_DELETED]: { id: number; deletedBy?: "self" | "admin" };
   [SocketEvents.CHAT_MESSAGE]: import("../client-data/js/chat_protocol.js").ChatLiveMessage;
   [SocketEvents.BOARD_DELETED]: { boardName: string };
   [SocketEvents.BOARDSTATE]: AppBoardState;

@@ -1840,7 +1840,13 @@ text {
 }
 .board-chat-messages li.board-chat-message-manageable {
   position: relative;
-  padding-right: 32px;
+  padding-right: 64px;
+}
+.board-chat-messages li.board-chat-message-own {
+  padding-right: 64px;
+}
+.board-chat-messages li.board-chat-message-own.board-chat-message-manageable {
+  padding-right: 96px;
 }
 .board-chat-panel .board-chat-delete {
   position: absolute;
@@ -1852,7 +1858,21 @@ text {
   justify-content: center;
   align-items: center;
 }
+.board-chat-panel .board-chat-edit {
+  position: absolute;
+  right: 32px;
+  top: 6px;
+  padding: 5px;
+  min-width: 28px;
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+}
+.board-chat-message-manageable .board-chat-edit {
+  right: 64px;
+}
 .board-chat-delete svg,
+.board-chat-edit svg,
 .board-chat-reply svg,
 .board-chat-panel header button svg,
 .board-chat-reply-strip button svg {
@@ -1863,8 +1883,31 @@ text {
   position: relative;
   padding-right: 32px;
 }
-.board-chat-messages li.board-chat-message-manageable {
-  padding-right: 64px;
+/* A soft-deleted message stays as a placeholder row: name and time kept,
+   text replaced by who deleted it, in muted italic type. */
+.board-chat-messages li.board-chat-message-deleted {
+  padding-right: 0;
+}
+.board-chat-deleted-text {
+  font-style: italic;
+  color: #667085;
+}
+.board-chat-edited {
+  font-size: 11px;
+  color: #667085;
+  font-style: italic;
+}
+.board-chat-editor textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  font: inherit;
+}
+.board-chat-editor-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  margin-top: 4px;
 }
 /* Replies render as their own flat chronological message (LINE-style
    quote-reply): the quoted parent sits inside the reply's own bubble,

@@ -18,6 +18,7 @@ import {
 } from "../persistence/board_lifecycle.mjs";
 import {
   deleteChatMessage,
+  editChatMessage,
   getChatMessage,
   readChatHistory,
   saveChatMessage,
@@ -29,7 +30,7 @@ import { getSocketHeaderValue, getSocketUserSecret } from "./request.mjs";
 import { isTurnstileValidationActive } from "./turnstile.mjs";
 
 /** @import { AppSocket, ServerConfig } from "../../types/server-runtime.d.ts" */
-/** @import { ChatSendResult, ChatHistoryResult, ChatDeleteResult } from "../../client-data/js/chat_protocol.js" */
+/** @import { ChatSendResult, ChatHistoryResult, ChatDeleteResult, ChatEditResult } from "../../client-data/js/chat_protocol.js" */
 /** @typedef {{windowStart: number, count: number, lastSeen: number}} ChatRateState */
 /** @type {WeakMap<ServerConfig, Map<string, ChatRateState>>} */
 const rateMaps = new WeakMap();
@@ -97,6 +98,15 @@ function rateAllowed(config, key, limit) {
   return next.count <= limit;
 }
 
+/** The stored author hash for a viewer: the same hash handleChatSend
+ * stores with a message, so authorship can be checked without ever
+ * sending the hash to a client. @param {{userSecret?: string, ip?: string}} user */
+function authorHashOf(user) {
+  return createHash("sha256")
+    .update(user.userSecret || user.ip || "")
+    .digest("hex");
+}
+
 /** @param {AppSocket} socket @param {string} board @param {ServerConfig} config */
 function viewer(socket, board, config) {
   return socket.connected &&
@@ -123,6 +133,7 @@ export async function handleChatHistory(socket, board, config, payload, ack) {
       board,
       config,
       typeof before === "number" ? before : undefined,
+      authorHashOf(user),
     );
     if (!viewer(socket, board, config) || isBoardDeleting(board, config))
       return ack({ ok: false, error: "chat_unavailable" });
@@ -176,9 +187,7 @@ export async function handleChatSend(socket, board, config, payload, ack) {
       )
         return ack({ ok: false, error: "chat_unavailable" });
       const message = await saveChatMessage(board, config, {
-        author: createHash("sha256")
-          .update(user.userSecret || user.ip)
-          .digest("hex"),
+        author: authorHashOf(user),
         clientId,
         name: `${isAdministrator(socket, config) ? "🌸" : ""}${user.name}`,
         text,
@@ -201,13 +210,64 @@ export async function handleChatSend(socket, board, config, payload, ack) {
   }
 }
 
+/** @param {AppSocket} socket @param {string} board @param {ServerConfig} config @param {unknown} payload @param {(result: ChatEditResult) => void} ack */
+export async function handleChatEdit(socket, board, config, payload, ack) {
+  if (typeof ack !== "function") return;
+  try {
+    const user = viewer(socket, board, config);
+    if (!user || !canReportOnBoard(config, board, socket))
+      return ack({ ok: false, error: "chat_unavailable" });
+    if (!payload || typeof payload !== "object" || Array.isArray(payload))
+      return ack({ ok: false, error: "chat_edit_failed" });
+    const input = /** @type {{id?: unknown, text?: unknown}} */ (payload);
+    const text = normalizeChatText(input.text);
+    if (text === null || !validChatCursor(input.id))
+      return ack({ ok: false, error: "chat_edit_failed" });
+    if (!rateAllowed(config, `edit:${board}:${user.ip}`, 5))
+      return ack({ ok: false, error: "chat_rate_limited" });
+    const id = /** @type {number} */ (input.id);
+    await orderedMutation(config, board, async () => {
+      if (
+        !viewer(socket, board, config) ||
+        !canReportOnBoard(config, board, socket)
+      )
+        return ack({ ok: false, error: "chat_unavailable" });
+      const message = await editChatMessage(
+        board,
+        config,
+        id,
+        authorHashOf(user),
+        text,
+      );
+      if (message === null) {
+        // A null edit means unknown, deleted, or someone else's message;
+        // tell the two cases apart so a forbidden edit is not reported
+        // as a failure to find the message.
+        if (!(await getChatMessage(board, config, id)))
+          return ack({ ok: false, error: "chat_edit_failed" });
+        return ack({ ok: false, error: "chat_edit_forbidden" });
+      }
+      await assertBoardActive(board, config);
+      if (!viewer(socket, board, config))
+        return ack({ ok: false, error: "chat_unavailable" });
+      // An edit is broadcast as an ordinary chat message; receivers upsert
+      // it by id (see BoardChat.receive). The sender's copy carries own.
+      socket.emit(SocketEvents.CHAT_MESSAGE, { ...message, own: true });
+      socket.broadcast.to(board).emit(SocketEvents.CHAT_MESSAGE, message);
+      ack({ ok: true, message });
+    });
+  } catch (error) {
+    console.error("chat.edit_failed", error);
+    ack({ ok: false, error: "chat_edit_failed" });
+  }
+}
+
 /** @param {AppSocket} socket @param {string} board @param {ServerConfig} config @param {unknown} payload @param {(result: ChatDeleteResult) => void} ack */
 export async function handleChatDelete(socket, board, config, payload, ack) {
   if (typeof ack !== "function") return;
   try {
     const user = viewer(socket, board, config);
-    if (!user || !isAdministrator(socket, config))
-      return ack({ ok: false, error: "chat_delete_forbidden" });
+    if (!user) return ack({ ok: false, error: "chat_delete_forbidden" });
     if (!payload || typeof payload !== "object" || Array.isArray(payload))
       return ack({ ok: false, error: "chat_delete_failed" });
     const id = /** @type {{id?: unknown}} */ (payload).id;
@@ -215,17 +275,33 @@ export async function handleChatDelete(socket, board, config, payload, ack) {
       return ack({ ok: false, error: "chat_delete_failed" });
     if (!rateAllowed(config, `delete:${board}:${user.ip}`, 20))
       return ack({ ok: false, error: "chat_rate_limited" });
+    // Anyone may delete their own message; deleting someone else's needs
+    // an administrator. The store computes deletedBy ("self" vs "admin")
+    // and reports a repeated delete with its original deleter.
+    const isAdmin = isAdministrator(socket, config);
     await orderedMutation(config, board, async () => {
-      if (!viewer(socket, board, config) || !isAdministrator(socket, config))
+      if (!viewer(socket, board, config))
+        return ack({ ok: false, error: "chat_unavailable" });
+      const result = await deleteChatMessage(board, config, id, {
+        author: authorHashOf(user),
+        isAdmin,
+      });
+      if (result === null) {
+        if (!(await getChatMessage(board, config, id)))
+          return ack({ ok: false, error: "chat_delete_failed" });
         return ack({ ok: false, error: "chat_delete_forbidden" });
-      if (!(await deleteChatMessage(board, config, id)))
-        return ack({ ok: false, error: "chat_delete_failed" });
+      }
       await assertBoardActive(board, config);
       if (!viewer(socket, board, config))
         return ack({ ok: false, error: "chat_unavailable" });
-      socket.emit(SocketEvents.CHAT_DELETED, { id });
-      socket.broadcast.to(board).emit(SocketEvents.CHAT_DELETED, { id });
-      ack({ ok: true, id });
+      socket.emit(SocketEvents.CHAT_DELETED, {
+        id,
+        deletedBy: result.deletedBy,
+      });
+      socket.broadcast
+        .to(board)
+        .emit(SocketEvents.CHAT_DELETED, { id, deletedBy: result.deletedBy });
+      ack({ ok: true, id, deletedBy: result.deletedBy });
     });
   } catch (error) {
     console.error("chat.delete_failed", error);

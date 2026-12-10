@@ -8,7 +8,7 @@ import {
 import { SocketEvents } from "./socket_events.js";
 
 /** @import { AppToolsState, AppSocket } from "../../types/app-runtime" */
-/** @import { ChatMessage, ChatPage, ChatSendResult, ChatHistoryResult, ChatDeleteResult } from "./chat_protocol.js" */
+/** @import { ChatMessage, ChatPage, ChatSendResult, ChatHistoryResult, ChatDeleteResult, ChatEditResult } from "./chat_protocol.js" */
 
 const CHAT_ERRORS = new Set([
   "chat_unavailable",
@@ -19,6 +19,8 @@ const CHAT_ERRORS = new Set([
   "chat_send_failed",
   "chat_delete_failed",
   "chat_delete_forbidden",
+  "chat_edit_failed",
+  "chat_edit_forbidden",
 ]);
 const OLDER_HISTORY_THRESHOLD = 80;
 
@@ -77,6 +79,9 @@ function createChatSvgIcon(paths) {
 const CHAT_ICON_CLOSE = ["M6 6l12 12M18 6L6 18"];
 const CHAT_ICON_REPLY = ["M9 14 4 9l5-5", "M4 9h10.5a5.5 5.5 0 0 1 0 11H11"];
 const CHAT_ICON_DELETE = ["M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"];
+const CHAT_ICON_EDIT = [
+  "M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z",
+];
 
 export class BoardChat {
   /** @param {() => AppToolsState} getTools */
@@ -89,7 +94,16 @@ export class BoardChat {
     this.sending = false;
     this.canDelete = false;
     this.deletedIds = new Set();
+    // Who deleted each id in deletedIds ("self" | "admin"), from the live
+    // CHAT_DELETED broadcast or a history page. A page that was in flight
+    // when the delete arrived still carries the pre-delete text, so
+    // loadHistory applies the recorded placeholder instead of resurrecting it.
+    this.deletedByById = new Map();
     this.pendingDeletes = new Set();
+    this.pendingEdits = new Set();
+    // The message id currently being edited inline, or null. Only one row
+    // edits at a time; render() rebuilds it from this state.
+    this.editingId = /** @type {number | null} */ (null);
     this.nextBefore = /** @type {number | null} */ (null);
     this.pending =
       /** @type {{text: string, clientId: string, replyTo?: number | null} | null} */ (
@@ -417,7 +431,10 @@ export class BoardChat {
         socket === this.getTools().connection.socket &&
         validChatCursor(message?.id)
       )
-        this.receiveDeleted(message.id);
+        this.receiveDeleted(
+          message.id,
+          message?.deletedBy === "self" ? "self" : "admin",
+        );
     });
     socket.on(SocketEvents.CHAT_MESSAGE, (message) => {
       if (
@@ -443,32 +460,57 @@ export class BoardChat {
 
   /** @param {ChatMessage} message */
   receive(message) {
-    if (this.messages.has(message.id) || this.deletedIds.has(message.id))
-      return;
+    // Upsert by id: a fresh message is added, an edit replaces the stored
+    // row in place. A soft-deleted row is remembered so its quote renders
+    // disabled, like a delete received live. The send/edit ack carries no
+    // `own` flag (only the live echo does), so keep a known own flag
+    // instead of letting the ack clear it.
+    if (message.deleted) this.deletedIds.add(message.id);
+    if (message.own === undefined && this.messages.get(message.id)?.own)
+      message.own = true;
     const atBottom =
       this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight <
       40;
+    const isNew = !this.messages.has(message.id);
     this.messages.set(message.id, message);
     this.render();
     if (this.status.textContent === this.getTools().i18n.t("chat_empty"))
       this.showStatus("");
-    if (atBottom) this.list.scrollTop = this.list.scrollHeight;
+    if (isNew && atBottom) this.list.scrollTop = this.list.scrollHeight;
   }
 
-  /** @param {number} id */
-  receiveDeleted(id) {
+  /** @param {number} id @param {"self" | "admin"} deletedBy */
+  receiveDeleted(id, deletedBy) {
     this.deletedIds.add(id);
-    this.messages.delete(id);
-    // Deleting a parent never removes its replies; render() shows them with
-    // a deleted-parent marker instead.
+    this.deletedByById.set(id, deletedBy);
+    // A delete never removes the row: it becomes a placeholder (name and
+    // time kept, text replaced by the deleted-by string). Deleting a parent
+    // never removes its replies; render() shows them with a deleted-parent
+    // marker instead.
+    const message = this.messages.get(id);
+    if (message) {
+      message.deleted = true;
+      message.deletedBy = deletedBy;
+      message.text = "";
+    }
     if (this.pendingReply?.id === id) this.setPendingReply(null);
+    if (this.editingId === id) this.editingId = null;
     this.render();
-    if (this.messages.size === 0) this.showStatus("chat_empty");
+    // Do not claim "no messages" while a history load is still in
+    // flight: the row may simply not have arrived yet.
+    if (this.messages.size === 0 && !this.loading)
+      this.showStatus("chat_empty");
   }
 
   /** @param {ChatMessage} message */
   async deleteMessage(message) {
-    if (!this.canDelete || this.pendingDeletes.has(message.id)) return;
+    // Anyone may delete their own message; an administrator may delete
+    // anyone's. The server decides which placeholder applies.
+    if (
+      (!this.canDelete && !message.own) ||
+      this.pendingDeletes.has(message.id)
+    )
+      return;
     this.pendingDeletes.add(message.id);
     this.render();
     const Tools = this.getTools();
@@ -492,20 +534,83 @@ export class BoardChat {
         await request(socket, SocketEvents.CHAT_DELETE, { id: message.id })
       );
       if (result?.ok && result.id === message.id) {
-        this.receiveDeleted(result.id);
+        this.receiveDeleted(result.id, result.deletedBy);
         this.showStatus(this.messages.size === 0 ? "chat_empty" : "");
       } else {
         const error =
           result && !result.ok && CHAT_ERRORS.has(result.error)
             ? result.error
             : "chat_delete_failed";
-        if (error === "chat_delete_forbidden") this.canDelete = false;
+        // Only an administrator's session expiring clears the admin
+        // controls; an own delete rejected as forbidden must not hide them.
+        if (error === "chat_delete_forbidden" && !message.own)
+          this.canDelete = false;
         this.showStatus(error);
       }
     } catch {
       this.showStatus("chat_delete_failed");
     } finally {
       this.pendingDeletes.delete(message.id);
+      this.render();
+    }
+  }
+
+  /** @param {ChatMessage} message */
+  startEdit(message) {
+    if (!message.own || message.deleted) return;
+    this.editingId = message.id;
+    this.render();
+    const textarea = this.list.querySelector(
+      `[data-message-id="${message.id}"] textarea`,
+    );
+    if (textarea instanceof HTMLTextAreaElement) {
+      textarea.focus({ preventScroll: true });
+      textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    }
+  }
+
+  cancelEdit() {
+    this.editingId = null;
+    this.render();
+  }
+
+  /** @param {ChatMessage} message @param {string} text */
+  async editMessage(message, text) {
+    const normalized = normalizeChatText(text);
+    if (normalized === null || this.pendingEdits.has(message.id)) {
+      this.showStatus("chat_invalid");
+      return;
+    }
+    const socket = this.getTools().connection.socket;
+    if (!socket || !this.syncConnection()) {
+      this.showStatus("chat_unavailable");
+      return;
+    }
+    this.pendingEdits.add(message.id);
+    try {
+      const result = /** @type {ChatEditResult} */ (
+        await request(socket, SocketEvents.CHAT_EDIT, {
+          id: message.id,
+          text: normalized,
+        })
+      );
+      if (result?.ok && result.message?.id === message.id) {
+        this.editingId = null;
+        this.receive(result.message);
+        this.showStatus("");
+      } else {
+        const error =
+          result && !result.ok && CHAT_ERRORS.has(result.error)
+            ? result.error
+            : "chat_edit_failed";
+        this.showStatus(error);
+      }
+    } catch {
+      this.showStatus("chat_edit_failed");
+    } finally {
+      this.pendingEdits.delete(message.id);
+      // Re-render so the edit button is enabled again: receive() renders
+      // while the id is still pending, which would leave it disabled.
       this.render();
     }
   }
@@ -525,7 +630,8 @@ export class BoardChat {
     // The deleted marker is shown whenever the parent is not in the
     // loaded page — including a merely unloaded parent after a reload,
     // where the client cannot tell deleted from unloaded until a jump
-    // exhausts history.
+    // exhausts history — and when the parent is loaded as a soft-delete
+    // placeholder.
     if (message.replyTo) {
       row.classList.add("board-chat-message-reply");
       const parentId = message.replyTo;
@@ -546,10 +652,20 @@ export class BoardChat {
       if (parent) {
         const name = document.createElement("bdi");
         name.textContent = parent.name;
-        const excerpt = document.createElement("span");
-        excerpt.dir = "auto";
-        excerpt.textContent = truncateChatReplyText(parent.text);
-        quote.append(name, ": ", excerpt);
+        quote.append(name, ": ");
+        if (parent.deleted) {
+          // The parent is on this page as a soft-delete placeholder: its
+          // text is cleared, so show the deleted marker, not an empty quote.
+          const deleted = document.createElement("span");
+          deleted.className = "board-chat-quote-deleted";
+          deleted.textContent = this.getTools().i18n.t("chat_reply_deleted");
+          quote.append(deleted);
+        } else {
+          const excerpt = document.createElement("span");
+          excerpt.dir = "auto";
+          excerpt.textContent = truncateChatReplyText(parent.text);
+          quote.append(excerpt);
+        }
       } else {
         if (message.replyName) {
           const name = document.createElement("bdi");
@@ -586,10 +702,71 @@ export class BoardChat {
       { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" },
     ).format(date);
     meta.append(name, time);
+    if (message.editedAt) {
+      const edited = document.createElement("span");
+      edited.className = "board-chat-edited";
+      edited.textContent = this.getTools().i18n.t("chat_edited");
+      meta.append(edited);
+    }
+    row.append(meta);
+    if (message.deleted) {
+      // A soft-deleted message stays visible as a placeholder: the name
+      // and time are kept, the text is replaced by who deleted it. No
+      // reply, edit or delete buttons on a deleted row.
+      row.classList.add("board-chat-message-deleted");
+      const placeholder = document.createElement("p");
+      placeholder.dir = "auto";
+      placeholder.className = "board-chat-deleted-text";
+      placeholder.textContent = this.getTools().i18n.t(
+        message.deletedBy === "self"
+          ? "chat_deleted_by_author"
+          : "chat_deleted_by_admin",
+      );
+      row.append(placeholder);
+      return row;
+    }
+    if (this.editingId === message.id) {
+      const editor = document.createElement("div");
+      editor.className = "board-chat-editor";
+      const textarea = document.createElement("textarea");
+      textarea.rows = 2;
+      textarea.maxLength = CHAT_MAX_LENGTH * 2;
+      textarea.value = message.text;
+      textarea.dir = "auto";
+      textarea.setAttribute("aria-label", this.getTools().i18n.t("chat_edit"));
+      const actions = document.createElement("div");
+      actions.className = "board-chat-editor-actions";
+      const save = document.createElement("button");
+      save.type = "button";
+      save.textContent = this.getTools().i18n.t("chat_edit_save");
+      save.addEventListener("click", () => {
+        void this.editMessage(message, textarea.value);
+      });
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.textContent = this.getTools().i18n.t("chat_edit_cancel");
+      cancel.addEventListener("click", () => {
+        this.cancelEdit();
+      });
+      actions.append(save, cancel);
+      editor.append(textarea, actions);
+      textarea.addEventListener("keydown", (event) => {
+        event.stopPropagation();
+        if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+          event.preventDefault();
+          void this.editMessage(message, textarea.value);
+        } else if (event.key === "Escape") {
+          event.preventDefault();
+          this.cancelEdit();
+        }
+      });
+      row.append(editor);
+      return row;
+    }
     const text = document.createElement("p");
     text.dir = "auto";
     text.textContent = message.text;
-    row.append(meta, text);
+    row.append(text);
     const reply = document.createElement("button");
     reply.type = "button";
     reply.className = "board-chat-reply";
@@ -600,7 +777,23 @@ export class BoardChat {
       this.startReply(message);
     });
     row.append(reply);
-    if (this.canDelete) {
+    // An edit button only ever appears on the viewer's own messages; the
+    // server enforces the same rule, so a forged client cannot edit others.
+    if (message.own) {
+      row.classList.add("board-chat-message-own");
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "board-chat-edit";
+      edit.append(createChatSvgIcon(CHAT_ICON_EDIT));
+      edit.setAttribute("aria-label", this.getTools().i18n.t("chat_edit"));
+      edit.title = this.getTools().i18n.t("chat_edit");
+      edit.disabled = this.pendingEdits.has(message.id);
+      edit.addEventListener("click", () => {
+        this.startEdit(message);
+      });
+      row.append(edit);
+    }
+    if (this.canDelete || message.own) {
       row.classList.add("board-chat-message-manageable");
       const button = document.createElement("button");
       button.type = "button";
@@ -671,9 +864,22 @@ export class BoardChat {
       const scrollTop = this.list.scrollTop,
         scrollHeight = this.list.scrollHeight;
       this.canDelete = page.canDelete === true;
-      for (const message of page.messages)
-        if (!this.deletedIds.has(message.id))
-          this.messages.set(message.id, message);
+      for (const message of page.messages) {
+        // Soft-deleted rows stay in the list as placeholders; remember
+        // them so their quotes render disabled like a live delete.
+        if (message.deleted) {
+          this.deletedIds.add(message.id);
+          this.deletedByById.set(message.id, message.deletedBy ?? "admin");
+        } else if (this.deletedIds.has(message.id)) {
+          // A live delete arrived while this page was in flight, so the
+          // page still carries the pre-delete text. Apply the placeholder
+          // recorded by receiveDeleted instead of resurrecting the text.
+          message.deleted = true;
+          message.deletedBy = this.deletedByById.get(message.id) ?? "admin";
+          message.text = "";
+        }
+        this.messages.set(message.id, message);
+      }
       this.nextBefore = page.nextBefore;
       this.loaded = true;
       this.render();

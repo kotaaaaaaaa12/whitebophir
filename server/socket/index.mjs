@@ -22,9 +22,10 @@ import {
 } from "../persistence/board_lifecycle.mjs";
 import { resetBans } from "./bans.mjs";
 import {
+  handleChatDelete,
+  handleChatEdit,
   handleChatHistory,
   handleChatSend,
-  handleChatDelete,
 } from "./chat.mjs";
 import {
   boardMutationTraceAttributes,
@@ -841,6 +842,9 @@ async function handleSocketConnection(socket, config) {
   );
   onSocketEvent(socket, SocketEvents.CHAT_DELETE, (payload, ack) =>
     handleChatDelete(socket, boardName, config, payload, ack),
+  );
+  onSocketEvent(socket, SocketEvents.CHAT_EDIT, (payload, ack) =>
+    handleChatEdit(socket, boardName, config, payload, ack),
   );
   onSocketEvent(socket, SocketEvents.CHAT_SEND, (payload, ack) =>
     handleChatSend(socket, boardName, config, payload, ack),
