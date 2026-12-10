@@ -58,6 +58,59 @@ test("chat sits under people, shares literal messages only with its board and re
   }
 });
 
+test("board chat replies nest under their parent, quote it, flatten a reply to a reply and survive reload", async ({
+  boardPage,
+  page,
+}) => {
+  await page.addInitScript(() =>
+    localStorage.setItem("wbo.displayName", "こた"),
+  );
+  await boardPage.gotoBoard("chat-replies");
+  await boardPage.waitForSocketConnected();
+  await page.locator("#boardChatToggle").tap();
+  const panel = page.locator("#boardChatPanel");
+  const input = page.locator("#boardChatInput");
+  await input.fill("parent message");
+  await input.press("Enter");
+  await expect(panel.locator("li")).toHaveCount(1);
+  await panel.locator("li").first().locator(".board-chat-reply").click();
+  const strip = panel.locator(".board-chat-reply-strip");
+  await expect(strip).toBeVisible();
+  await expect(strip).toContainText("Replying to こた: parent message");
+  await input.fill("child reply");
+  await input.press("Enter");
+  await expect(panel.locator("li")).toHaveCount(2);
+  await expect(strip).toBeHidden();
+  const replyRow = panel.locator("li.board-chat-message-reply");
+  await expect(replyRow).toHaveCount(1);
+  await expect(replyRow.locator(".board-chat-quote")).toContainText(
+    "parent message",
+  );
+  await expect(replyRow.locator("p")).toHaveText("child reply");
+  // Replying to a reply targets the thread root, so it stays one level deep.
+  await replyRow.locator(".board-chat-reply").click();
+  await expect(strip).toContainText("Replying to こた: parent message");
+  await input.fill("grandchild reply");
+  await input.press("Enter");
+  await expect(panel.locator("li")).toHaveCount(3);
+  await expect(panel.locator("li.board-chat-message-reply")).toHaveCount(2);
+  await expect(panel.locator("li p").last()).toHaveText("grandchild reply");
+  // Escape cancels a reply in progress without closing the panel.
+  await panel.locator("li").first().locator(".board-chat-reply").click();
+  await expect(strip).toBeVisible();
+  await input.press("Escape");
+  await expect(strip).toBeHidden();
+  await expect(panel).toBeVisible();
+  await page.reload();
+  await boardPage.waitForSocketConnected();
+  await page.locator("#boardChatToggle").tap();
+  await expect(panel.locator("li")).toHaveCount(3);
+  await expect(panel.locator("li.board-chat-message-reply")).toHaveCount(2);
+  await expect(
+    panel.locator("li.board-chat-message-reply .board-chat-quote").first(),
+  ).toContainText("parent message");
+});
+
 test("chat keyboard preserves focus and board tool, handles composition and multiline, and keeps a failed draft for retry", async ({
   boardPage,
   page,
@@ -639,6 +692,54 @@ adminChatTest(
     } finally {
       await peerContext.close();
     }
+  },
+);
+
+adminChatTest(
+  "deleting a parent chat message leaves its replies with a deleted marker",
+  async ({ boardPage, page, server }) => {
+    await boardPage.gotoBoard("chat-reply-delete");
+    await boardPage.waitForSocketConnected();
+    await page.locator("#boardChatToggle").tap();
+    const panel = page.locator("#boardChatPanel");
+    const input = page.locator("#boardChatInput");
+    await input.fill("parent to remove");
+    await input.press("Enter");
+    await expect(panel.locator("li")).toHaveCount(1);
+    await panel.locator("li").first().locator(".board-chat-reply").click();
+    await input.fill("reply that stays");
+    await input.press("Enter");
+    await expect(panel.locator("li")).toHaveCount(2);
+    const login = await page.request.post(`${server.serverUrl}/api/admin`, {
+      headers: { "x-wbo-admin": "1" },
+      data: { password: "chat-browser-password" },
+    });
+    expect(login.status()).toBe(200);
+    await page.reload();
+    await boardPage.waitForSocketConnected();
+    await page.locator("#boardChatToggle").tap();
+    const trash = page.locator(".board-chat-delete").first();
+    await expect(trash).toBeVisible();
+    await trash.tap();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText("parent to remove");
+    await dialog
+      .getByRole("button", { name: "Delete message", exact: true })
+      .tap();
+    await expect(panel.locator("li")).toHaveCount(1);
+    const replyRow = panel.locator("li.board-chat-message-reply");
+    await expect(replyRow).toHaveCount(1);
+    await expect(replyRow.locator("p")).toHaveText("reply that stays");
+    await expect(replyRow.locator(".board-chat-quote")).toContainText(
+      "Deleted message",
+    );
+    await page.reload();
+    await boardPage.waitForSocketConnected();
+    await page.locator("#boardChatToggle").tap();
+    await expect(panel.locator("li")).toHaveCount(1);
+    await expect(panel.locator(".board-chat-quote")).toContainText(
+      "Deleted message",
+    );
   },
 );
 

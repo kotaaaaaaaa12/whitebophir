@@ -1,4 +1,7 @@
-import { saveStoredColorPreference } from "./board_preferences.js";
+import {
+  saveStoredColorPreference,
+  saveStoredToolSizes,
+} from "./board_preferences.js";
 import { DEFAULT_BOARD_SCALE } from "./board_viewport.js";
 import { clampCoord, clampOpacity, clampSize } from "./message_limits.js";
 
@@ -181,6 +184,22 @@ export class ViewportStateModule {
   }
 }
 
+/** Size used when no stored per-tool size exists. */
+const DEFAULT_TOOL_SIZE = 40;
+
+/**
+ * Syncs the #chooseSize slider with a size. No-ops outside the browser
+ * (for example in Node tests) where `document` does not exist.
+ * @param {number} size
+ */
+function syncSizeChooser(size) {
+  if (typeof document === "undefined") return;
+  const chooser = document.getElementById("chooseSize");
+  if (chooser instanceof HTMLInputElement) {
+    chooser.value = String(size);
+  }
+}
+
 export class PreferenceModule {
   /**
    * @param {ColorPreset[]} presets
@@ -191,8 +210,17 @@ export class PreferenceModule {
     this.colorChooser = /** @type {HTMLInputElement | null} */ (null);
     this.colorButtonsInitialized = false;
     this.currentColor = initial.color;
+    /** @type {string} */
+    this.activeTool = initial.tool || "hand";
+    /** @type {{pencil: number, eraser: number, __shared: number}} */
+    this.toolSizes = {
+      pencil: clampSize(initial.toolSizes?.pencil ?? DEFAULT_TOOL_SIZE),
+      eraser: clampSize(initial.toolSizes?.eraser ?? DEFAULT_TOOL_SIZE),
+      // Every tool without its own slot shares this one.
+      __shared: clampSize(initial.size),
+    };
     /** @type number */
-    this.currentSize = clampSize(initial.size);
+    this.currentSize = this.getSizeForTool(this.activeTool);
     /** @type number */
     this.currentOpacity = clampOpacity(initial.opacity);
     /** @type AppInitialPreferences */
@@ -225,16 +253,62 @@ export class PreferenceModule {
     return this.currentSize;
   }
 
+  /**
+   * Pencil and eraser keep separate sizes; every other tool shares one slot.
+   * @param {string} toolId
+   */
+  getSizeForTool(toolId) {
+    if (toolId === "pencil") return this.toolSizes.pencil;
+    if (toolId === "eraser") return this.toolSizes.eraser;
+    return this.toolSizes.__shared;
+  }
+
   /** @param {number} value */
   setSize(value) {
-    this.currentSize = clampSize(value);
-    const chooser = document.getElementById("chooseSize");
-    if (chooser instanceof HTMLInputElement) {
-      chooser.value = String(this.currentSize);
+    return this.setSizeForTool(this.activeTool, value);
+  }
+
+  /**
+   * Stores `value` in the given tool's size slot. When the tool is the
+   * active one, the current size, the slider, and the size handlers sync
+   * exactly as `setSize` does.
+   * @param {string} toolId
+   * @param {number} value
+   */
+  setSizeForTool(toolId, value) {
+    const size = clampSize(value);
+    if (toolId === "pencil") {
+      this.toolSizes.pencil = size;
+    } else if (toolId === "eraser") {
+      this.toolSizes.eraser = size;
+    } else {
+      this.toolSizes.__shared = size;
     }
-    this.sizeChangeHandlers.forEach((handler) => {
-      handler(this.currentSize);
+    saveStoredToolSizes({
+      pencil: this.toolSizes.pencil,
+      eraser: this.toolSizes.eraser,
     });
+    if (toolId !== this.activeTool) return size;
+    this.currentSize = size;
+    syncSizeChooser(size);
+    this.sizeChangeHandlers.forEach((handler) => {
+      handler(size);
+    });
+    return size;
+  }
+
+  /**
+   * Makes `toolId` the active tool, syncing the current size (and the
+   * slider, via the size handlers) to that tool's slot. Handlers fire
+   * once, only when the size actually changes.
+   * @param {string} toolId
+   */
+  setActiveTool(toolId) {
+    this.activeTool = toolId;
+    const size = this.getSizeForTool(toolId);
+    if (size !== this.currentSize) {
+      this.setSize(size);
+    }
     return this.currentSize;
   }
 
@@ -245,9 +319,11 @@ export class PreferenceModule {
   /** @param {number} value */
   setOpacity(value) {
     this.currentOpacity = clampOpacity(value);
-    const chooser = document.getElementById("chooseOpacity");
-    if (chooser instanceof HTMLInputElement) {
-      chooser.value = String(this.currentOpacity);
+    if (typeof document !== "undefined") {
+      const chooser = document.getElementById("chooseOpacity");
+      if (chooser instanceof HTMLInputElement) {
+        chooser.value = String(this.currentOpacity);
+      }
     }
     this.opacityChangeHandlers.forEach((handler) => {
       handler(this.currentOpacity);

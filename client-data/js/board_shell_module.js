@@ -78,11 +78,49 @@ export class BoardShellModule {
     document.documentElement.dataset.activeToolSecondary = "false";
     this.trackRecentBoardsOnPageShow();
     this.bindRenderedTools();
+    this.bindUndoKeyboardShortcuts();
+    this.bindUndoControls();
     this.applyInitialBoardState();
     this.bindPresencePanel();
     this.bindPreferenceControls();
     this.bindPageLifecycleEvents();
     this.bindMenuDrag();
+  }
+
+  /**
+   * Ctrl/Cmd+Z undoes, Ctrl/Cmd+Shift+Z and Ctrl/Cmd+Y redo. Bound here,
+   * before the style shortcuts' ctrl/meta early-return, so the modifier
+   * keys reach undo instead of being swallowed. Text inputs keep native
+   * undo via the isTextEntryTarget guard, and plain `z` (no modifier)
+   * still reaches the zoom tool shortcut.
+   */
+  bindUndoKeyboardShortcuts() {
+    const Tools = this.getTools();
+    window.addEventListener("keydown", (event) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      if (isTextEntryTarget(event.target)) return;
+      const key = event.key.toLowerCase();
+      if (key === "z" && !event.shiftKey) {
+        event.preventDefault();
+        Tools.undo?.undo();
+        return;
+      }
+      if ((key === "z" && event.shiftKey) || key === "y") {
+        event.preventDefault();
+        Tools.undo?.redo();
+      }
+    });
+  }
+
+  bindUndoControls() {
+    const Tools = this.getTools();
+    document
+      .getElementById("undoButton")
+      ?.addEventListener("click", () => Tools.undo?.undo());
+    document
+      .getElementById("redoButton")
+      ?.addEventListener("click", () => Tools.undo?.redo());
+    Tools.undo?.syncToolbarButtons();
   }
 
   trackRecentBoardsOnPageShow() {

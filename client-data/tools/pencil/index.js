@@ -635,7 +635,7 @@ function createLineMessage(state, lineId) {
     type: MutationType.CREATE,
     id: lineId,
     color: state.preferences.getColor(),
-    size: state.preferences.getSize(),
+    size: state.preferences.getSizeForTool("pencil"),
     opacity: state.preferences.getOpacity(),
   };
 }

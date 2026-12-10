@@ -555,6 +555,8 @@ export type OptimisticJournalEntry = {
   readonly dependencyItemIds: OptimisticItemIdSet;
   readonly rollback: OptimisticRollback;
   readonly message: ClientTrackedMessage;
+  /** Server-assigned sequence once the entry was promoted (accepted). */
+  readonly serverSeq?: number;
 };
 
 export type OptimisticJournalEntryInput = {
@@ -563,6 +565,7 @@ export type OptimisticJournalEntryInput = {
   readonly dependencyItemIds?: OptimisticItemIdSet;
   readonly rollback: OptimisticRollback;
   readonly message: ClientTrackedMessage;
+  readonly serverSeq?: number;
 };
 
 export type OptimisticJournalState = {
@@ -571,14 +574,34 @@ export type OptimisticJournalState = {
   dependencyMutationIdsForItemIds: (
     itemIds: OptimisticItemIdSet,
   ) => OptimisticMutationIdSet;
-  promote: (clientMutationId: string) => OptimisticJournalEntry[];
+  /** Moves a pending entry to the promoted store with its server seq. */
+  promote: (
+    clientMutationId: string,
+    serverSeq?: number,
+  ) => OptimisticJournalEntry[];
   reject: (clientMutationId: string) => OptimisticJournalEntry[];
   rejectByInvalidatedIds: (
     invalidatedIds: readonly string[],
   ) => OptimisticJournalEntry[];
+  has: (clientMutationId: string) => boolean;
+  promotedSeqForClientMutationId: (
+    clientMutationId: string,
+  ) => number | undefined;
+  lastPromotedSeqForItem: (itemId: string) => number | undefined;
+  promotedList: () => OptimisticJournalEntry[];
   reset: () => OptimisticJournalEntry[];
   list: () => OptimisticJournalEntry[];
   size: () => number;
+};
+
+/** One undoable user gesture: inverse messages undo it, forward messages redo it. */
+export type UndoAction = {
+  readonly affectedIds: ReadonlySet<string>;
+  /** Authoritative sequence when the gesture started; the conflict threshold. */
+  readonly baseSeq: number;
+  readonly forward: readonly LiveBoardMessage[];
+  readonly inverse: readonly LiveBoardMessage[];
+  readonly clientMutationIds: readonly string[];
 };
 
 export type ServerConfig = {
@@ -776,6 +799,7 @@ export type AppInitialPreferences = {
   readonly color: string;
   readonly size: number;
   readonly opacity: number;
+  readonly toolSizes?: Partial<Record<"pencil" | "eraser", number>>;
 };
 
 /** Current drawing preferences and their UI bindings. */
@@ -797,6 +821,10 @@ export type AppPresenceModule =
 /** Optimistic local mutation journal and rollback bookkeeping. */
 export type AppOptimisticModule =
   import("../client-data/js/board_optimistic_module.js").OptimisticModule;
+
+/** Client-side undo/redo for the user's own actions in this session. */
+export type AppUndoModule =
+  import("../client-data/js/board_undo_module.js").UndoModule;
 
 /** Local message hooks and unread-message badge state. */
 export type AppMessageModule =
@@ -864,6 +892,7 @@ export type AppToolsState = {
   status: AppStatusModule;
   replay: AppReplayModule;
   optimistic: AppOptimisticModule;
+  undo?: AppUndoModule;
   connection: AppConnectionModule;
   rateLimits: AppRateLimitModule;
   viewportState: AppViewportModule;

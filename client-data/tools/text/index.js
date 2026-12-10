@@ -70,6 +70,7 @@ function createInitialState(ctx, input) {
     viewport: ctx.runtime.viewport,
     preferences: ctx.runtime.preferences,
     writes: ctx.runtime.writes,
+    undo: ctx.runtime.undo,
     runtimeConfig: ctx.runtime.config,
     ids: ctx.runtime.ids,
     interaction: ctx.runtime.interaction,
@@ -487,6 +488,11 @@ function stopEdit(state) {
   state.curText.id = "";
   state.curText.sentText = "";
   state.input.value = "";
+  // A text session is one undo action: closing it here (Escape, Enter, a
+  // new press, a tool switch, or a rejected/deleted edit) finalizes the
+  // group so the toolbar undo button enables right away instead of waiting
+  // for the next gesture's beginGesture.
+  state.undo?.endGesture();
 }
 
 /** @param {TextState} state */

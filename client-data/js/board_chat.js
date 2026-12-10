@@ -1,8 +1,9 @@
 import {
   CHAT_MAX_LENGTH,
   normalizeChatText,
-  validChatMessage,
+  truncateChatReplyText,
   validChatCursor,
+  validChatMessage,
 } from "./chat_protocol.js";
 import { SocketEvents } from "./socket_events.js";
 
@@ -65,9 +66,14 @@ export class BoardChat {
     this.deletedIds = new Set();
     this.pendingDeletes = new Set();
     this.nextBefore = /** @type {number | null} */ (null);
-    this.pending = /** @type {{text: string, clientId: string} | null} */ (
-      null
-    );
+    this.pending =
+      /** @type {{text: string, clientId: string, replyTo?: number | null} | null} */ (
+        null
+      );
+    // A reply in progress: the thread root being replied to. Replying to a
+    // reply targets its root instead, so threads stay single-level.
+    this.pendingReply =
+      /** @type {{id: number, name: string, text: string} | null} */ (null);
     this.messages = /** @type {Map<number, ChatMessage>} */ (new Map());
     this.boundSockets = new WeakSet();
     this.generation = 0;
@@ -118,6 +124,24 @@ export class BoardChat {
     this.status.className = "board-chat-status";
     this.status.setAttribute("role", "status");
     this.status.setAttribute("aria-live", "polite");
+    this.replyStrip = document.createElement("div");
+    this.replyStrip.className = "board-chat-reply-strip";
+    this.replyStrip.hidden = true;
+    this.replyStripText = document.createElement("span");
+    this.replyStripText.dir = "auto";
+    const replyCancel = document.createElement("button");
+    replyCancel.type = "button";
+    replyCancel.textContent = "×";
+    replyCancel.setAttribute(
+      "aria-label",
+      getTools().i18n.t("chat_reply_cancel"),
+    );
+    replyCancel.title = getTools().i18n.t("chat_reply_cancel");
+    replyCancel.addEventListener("click", () => {
+      this.setPendingReply(null);
+      this.input.focus({ preventScroll: true });
+    });
+    this.replyStrip.append(this.replyStripText, replyCancel);
     this.form = document.createElement("form");
     this.form.className = "board-chat-form";
     this.input = document.createElement("textarea");
@@ -155,6 +179,7 @@ export class BoardChat {
       this.older,
       this.list,
       this.status,
+      this.replyStrip,
       this.form,
     );
     document.body.append(this.panel);
@@ -163,6 +188,11 @@ export class BoardChat {
       event.stopPropagation();
       if (event.key === "Escape") {
         event.preventDefault();
+        // Escape first cancels a reply in progress, then closes the panel.
+        if (this.pendingReply) {
+          this.setPendingReply(null);
+          return;
+        }
         this.close();
         this.toggle.focus({ preventScroll: true });
       }
@@ -253,6 +283,29 @@ export class BoardChat {
     this.status.textContent = key ? this.getTools().i18n.t(key) : "";
   }
 
+  /** @param {{id: number, name: string, text: string} | null} target */
+  setPendingReply(target) {
+    this.pendingReply = target;
+    this.replyStrip.hidden = target === null;
+    if (target)
+      this.replyStripText.textContent = this.getTools().i18n.format(
+        "chat_reply_to",
+        { name: target.name, text: truncateChatReplyText(target.text) },
+      );
+  }
+
+  /** @param {ChatMessage} message */
+  startReply(message) {
+    // A reply to a reply targets the thread root, matching the server's
+    // single-level flattening, so the strip always names the real parent.
+    const root =
+      message.replyTo && this.messages.get(message.replyTo)
+        ? /** @type {ChatMessage} */ (this.messages.get(message.replyTo))
+        : message;
+    this.setPendingReply({ id: root.id, name: root.name, text: root.text });
+    this.input.focus({ preventScroll: true });
+  }
+
   syncConnection() {
     const Tools = this.getTools();
     const ready =
@@ -315,6 +368,9 @@ export class BoardChat {
   receiveDeleted(id) {
     this.deletedIds.add(id);
     this.messages.delete(id);
+    // Deleting a parent never removes its replies; render() shows them with
+    // a deleted-parent marker instead.
+    if (this.pendingReply?.id === id) this.setPendingReply(null);
     this.render();
     if (this.messages.size === 0) this.showStatus("chat_empty");
   }
@@ -363,67 +419,121 @@ export class BoardChat {
     }
   }
 
+  /** @param {ChatMessage} message @returns {HTMLLIElement} */
+  createRow(message) {
+    const row = document.createElement("li");
+    row.dataset.messageId = String(message.id);
+    row.classList.add("board-chat-message-replyable");
+    // A quote of the parent: live data when the parent is on this page, the
+    // snapshot saved at send time when it is not, and a deleted marker when
+    // the parent was removed. Replies are never cascade-deleted.
+    if (message.replyTo) {
+      row.classList.add("board-chat-message-reply");
+      const parent = this.messages.get(message.replyTo);
+      const quote = document.createElement("blockquote");
+      quote.className = "board-chat-quote";
+      if (parent) {
+        const name = document.createElement("bdi");
+        name.textContent = parent.name;
+        const excerpt = document.createElement("span");
+        excerpt.dir = "auto";
+        excerpt.textContent = truncateChatReplyText(parent.text);
+        quote.append(name, ": ", excerpt);
+      } else {
+        if (message.replyName) {
+          const name = document.createElement("bdi");
+          name.textContent = message.replyName;
+          const excerpt = document.createElement("span");
+          excerpt.dir = "auto";
+          excerpt.textContent = message.replyText || "";
+          quote.append(name, ": ", excerpt);
+        }
+        const deleted = document.createElement("span");
+        deleted.className = "board-chat-quote-deleted";
+        deleted.textContent = this.getTools().i18n.t("chat_reply_deleted");
+        quote.append(deleted);
+      }
+      row.append(quote);
+    }
+    const meta = document.createElement("div");
+    meta.className = "board-chat-meta";
+    const name = document.createElement("bdi");
+    name.textContent = message.name;
+    const time = document.createElement("time");
+    const date = new Date(message.sentAt);
+    time.dateTime = date.toISOString();
+    time.textContent = new Intl.DateTimeFormat(
+      document.documentElement.lang || "en",
+      { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" },
+    ).format(date);
+    meta.append(name, time);
+    const text = document.createElement("p");
+    text.dir = "auto";
+    text.textContent = message.text;
+    row.append(meta, text);
+    const reply = document.createElement("button");
+    reply.type = "button";
+    reply.className = "board-chat-reply";
+    reply.textContent = "↩";
+    reply.setAttribute("aria-label", this.getTools().i18n.t("chat_reply"));
+    reply.title = this.getTools().i18n.t("chat_reply");
+    reply.addEventListener("click", () => {
+      this.startReply(message);
+    });
+    row.append(reply);
+    if (this.canDelete) {
+      row.classList.add("board-chat-message-manageable");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "board-chat-delete";
+      button.setAttribute("aria-label", this.getTools().i18n.t("chat_delete"));
+      button.title = this.getTools().i18n.t("chat_delete");
+      button.disabled = this.pendingDeletes.has(message.id);
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.setAttribute("width", "16");
+      svg.setAttribute("height", "16");
+      svg.setAttribute("aria-hidden", "true");
+      svg.setAttribute("fill", "none");
+      svg.setAttribute("stroke", "currentColor");
+      svg.setAttribute("stroke-width", "1.5");
+      const path = document.createElementNS(
+        "http://www.w3.org/2000/svg",
+        "path",
+      );
+      path.setAttribute(
+        "d",
+        "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7",
+      );
+      svg.append(path);
+      button.append(svg);
+      button.addEventListener("click", () => {
+        void this.deleteMessage(message);
+      });
+      row.append(button);
+    }
+    return row;
+  }
+
   render() {
     const fragment = document.createDocumentFragment();
-    for (const message of [...this.messages.values()].sort(
-      (a, b) => a.id - b.id,
-    )) {
-      const row = document.createElement("li");
-      row.dataset.messageId = String(message.id);
-      const meta = document.createElement("div");
-      meta.className = "board-chat-meta";
-      const name = document.createElement("bdi");
-      name.textContent = message.name;
-      const time = document.createElement("time");
-      const date = new Date(message.sentAt);
-      time.dateTime = date.toISOString();
-      time.textContent = new Intl.DateTimeFormat(
-        document.documentElement.lang || "en",
-        { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" },
-      ).format(date);
-      meta.append(name, time);
-      const text = document.createElement("p");
-      text.dir = "auto";
-      text.textContent = message.text;
-      row.append(meta, text);
-      if (this.canDelete) {
-        row.classList.add("board-chat-message-manageable");
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "board-chat-delete";
-        button.setAttribute(
-          "aria-label",
-          this.getTools().i18n.t("chat_delete"),
-        );
-        button.title = this.getTools().i18n.t("chat_delete");
-        button.disabled = this.pendingDeletes.has(message.id);
-        const svg = document.createElementNS(
-          "http://www.w3.org/2000/svg",
-          "svg",
-        );
-        svg.setAttribute("viewBox", "0 0 24 24");
-        svg.setAttribute("width", "16");
-        svg.setAttribute("height", "16");
-        svg.setAttribute("aria-hidden", "true");
-        svg.setAttribute("fill", "none");
-        svg.setAttribute("stroke", "currentColor");
-        svg.setAttribute("stroke-width", "1.5");
-        const path = document.createElementNS(
-          "http://www.w3.org/2000/svg",
-          "path",
-        );
-        path.setAttribute(
-          "d",
-          "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7",
-        );
-        svg.append(path);
-        button.append(svg);
-        button.addEventListener("click", () => {
-          void this.deleteMessage(message);
-        });
-        row.append(button);
-      }
-      fragment.append(row);
+    const ordered = [...this.messages.values()].sort((a, b) => a.id - b.id);
+    // Group each reply directly under its top-level parent; a reply whose
+    // parent is not on the current page keeps its id order as an orphan.
+    const children = new Map();
+    const roots = [];
+    for (const message of ordered) {
+      const parent = message.replyTo && this.messages.get(message.replyTo);
+      if (parent && !parent.replyTo) {
+        const siblings = children.get(parent.id) || [];
+        siblings.push(message);
+        children.set(parent.id, siblings);
+      } else roots.push(message);
+    }
+    for (const root of roots) {
+      fragment.append(this.createRow(root));
+      for (const child of children.get(root.id) || [])
+        fragment.append(this.createRow(child));
     }
     this.list.replaceChildren(fragment);
   }
@@ -509,7 +619,14 @@ export class BoardChat {
       return;
     }
     if (!this.pending || this.pending.text !== text)
-      this.pending = { text, clientId: crypto.randomUUID() };
+      this.pending = {
+        text,
+        clientId: crypto.randomUUID(),
+        replyTo: this.pendingReply?.id ?? null,
+      };
+    // A failed send keeps its nonce for retry; refresh the reply target in
+    // case it was set or cancelled while the draft waited.
+    this.pending.replyTo = this.pendingReply?.id ?? null;
     const pending = this.pending;
     const generation = ++this.sendGeneration;
     this.sending = true;
@@ -533,6 +650,7 @@ export class BoardChat {
       if (normalizeChatText(this.input.value) === pending.text)
         this.input.value = "";
       this.pending = null;
+      this.setPendingReply(null);
       this.showStatus("");
       this.list.scrollTop = this.list.scrollHeight;
     } catch {

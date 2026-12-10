@@ -331,6 +331,7 @@ export class ToolRegistryModule {
     if (!newTool.oneTouch) {
       updateCurrentToolChrome(toolName, newTool);
       replaceCurrentTool(newTool);
+      Tools.preferences.setActiveTool(toolName);
     }
 
     if (newTool.onstart) newTool.onstart(oldTool);
@@ -562,6 +563,9 @@ function getRenderedToolNames() {
  */
 export function addToolShortcut(key, callback) {
   window.addEventListener("keydown", (e) => {
+    // Plain-key shortcuts only: modifier combinations belong to the app
+    // (e.g. Ctrl/Cmd+Z is undo), never to tool switching.
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === key && !isTextEntryTarget(e.target)) {
       callback();
     }
@@ -691,6 +695,11 @@ export function createToolRuntimeModules(mountedTools, ownerToolName = "") {
         return mountedTools.writes.whenBoardWritable();
       },
     },
+    undo: {
+      endGesture() {
+        return mountedTools.undo?.endGesture();
+      },
+    },
     identity: mountedTools.identity,
     preferences: {
       getColor() {
@@ -702,6 +711,17 @@ export function createToolRuntimeModules(mountedTools, ownerToolName = "") {
       /** @param {number} size */
       setSize(size) {
         return mountedTools.preferences.setSize(size);
+      },
+      /** @param {string} toolId */
+      getSizeForTool(toolId) {
+        return mountedTools.preferences.getSizeForTool(toolId);
+      },
+      /**
+       * @param {string} toolId
+       * @param {number} size
+       */
+      setSizeForTool(toolId, size) {
+        return mountedTools.preferences.setSizeForTool(toolId, size);
       },
       getOpacity() {
         return mountedTools.preferences.getOpacity();
@@ -854,16 +874,43 @@ function createMountedTool(toolModule, toolState, toolName) {
       : undefined,
     serverRenderedElementSelector: toolModule.serverRenderedElementSelector,
     press: press
-      ? (x, y, evt, isTouchEvent) => press(toolState, x, y, evt, isTouchEvent)
+      ? (x, y, evt, isTouchEvent) => {
+          // Only the current tool starts a gesture. Always-on tools such
+          // as cursor keep their listeners attached alongside the active
+          // tool, so their press/release must not open or close undo
+          // groups (their press fires before the active tool's press and
+          // their release before its release, which would split one
+          // gesture into two actions).
+          if (tool === Tools.toolRegistry.current) {
+            Tools.undo?.beginGesture();
+          }
+          return press(toolState, x, y, evt, isTouchEvent);
+        }
       : undefined,
     move: move
       ? (x, y, evt, isTouchEvent) => move(toolState, x, y, evt, isTouchEvent)
       : undefined,
     release: release
-      ? (x, y, evt, isTouchEvent) => release(toolState, x, y, evt, isTouchEvent)
+      ? (x, y, evt, isTouchEvent) => {
+          try {
+            return release(toolState, x, y, evt, isTouchEvent);
+          } finally {
+            if (tool === Tools.toolRegistry.current) {
+              Tools.undo?.endGesture();
+            }
+          }
+        }
       : undefined,
     cancelTouchGesture: cancelTouchGesture
-      ? (evt) => cancelTouchGesture(toolState, evt)
+      ? (evt) => {
+          try {
+            cancelTouchGesture(toolState, evt);
+          } finally {
+            if (tool === Tools.toolRegistry.current) {
+              Tools.undo?.endGesture();
+            }
+          }
+        }
       : undefined,
     onMessage: onMessage
       ? (message) => onMessage(toolState, message)

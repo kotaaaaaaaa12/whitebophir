@@ -155,6 +155,35 @@
 					</fieldset>
 				</li>
 				</ul>
+
+			<!-- Undo/redo sit below the style section so they never shift
+				the style tool: the style panel is anchored to it, and
+				pushing it down would make the panel bottom-align instead
+				of top-aligning. -->
+			<ul class="tools" id="editHistory">
+				<li>
+					<button type="button" id="undoButton" class="history-button" disabled
+						aria-label="{{translations.undo}}" title="{{translations.undo}}">
+						<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false">
+							<path d="M9 14 4 9l5-5" fill="none" stroke="currentColor" stroke-width="2"
+								stroke-linecap="round" stroke-linejoin="round" />
+							<path d="M4 9h10a6 6 0 0 1 0 12h-3" fill="none" stroke="currentColor"
+								stroke-width="2" stroke-linecap="round" />
+						</svg>
+					</button>
+				</li>
+				<li>
+					<button type="button" id="redoButton" class="history-button" disabled
+						aria-label="{{translations.redo}}" title="{{translations.redo}}">
+						<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false">
+							<path d="m15 14 5-5-5-5" fill="none" stroke="currentColor" stroke-width="2"
+								stroke-linecap="round" stroke-linejoin="round" />
+							<path d="M20 9H10a6 6 0 0 0 0 12h3" fill="none" stroke="currentColor"
+								stroke-width="2" stroke-linecap="round" />
+						</svg>
+					</button>
+				</li>
+			</ul>
 			</div>
 		</div>
 

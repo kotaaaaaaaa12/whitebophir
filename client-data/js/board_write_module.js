@@ -464,6 +464,7 @@ export class WriteModule {
       !Tools.turnstile.isValidated()
     ) {
       Tools.optimistic.trackMutation(trackedData, rollback);
+      Tools.undo?.recordLocalWrite(trackedData, rollback);
       Tools.turnstile.queueProtectedWrite(trackedData);
       return true;
     }
@@ -471,6 +472,7 @@ export class WriteModule {
     const sent = this.send(trackedData) !== false;
     if (sent) {
       Tools.optimistic.trackMutation(trackedData, rollback);
+      Tools.undo?.recordLocalWrite(trackedData, rollback);
     }
     return sent;
   }

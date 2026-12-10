@@ -232,7 +232,7 @@ function flushPartialErase(state) {
 /** @param {EraserState} state @param {number} x @param {number} y */
 function eraseSegment(state, x, y) {
   const previous = state.lastPoint || { x, y };
-  const size = state.preferences.getSize();
+  const size = state.preferences.getSizeForTool("eraser");
   const area = state.board.svg.createSVGRect();
   area.x = Math.min(previous.x, x) - size / 2;
   area.y = Math.min(previous.y, y) - size / 2;

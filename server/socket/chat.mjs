@@ -3,26 +3,28 @@ import {
   normalizeChatText,
   validChatClientId,
   validChatCursor,
+  validChatReplyTo,
 } from "../../client-data/js/chat_protocol.js";
 import RateLimitCommon from "../../client-data/js/rate_limit_common.js";
 import { SocketEvents } from "../../client-data/js/socket_events.js";
 import {
-  readChatHistory,
-  saveChatMessage,
-  deleteChatMessage,
-} from "../persistence/chat_store.mjs";
+  adminSessionExpiry,
+  adminSessionFromCookie,
+} from "../auth/admin_session.mjs";
+import { SerialTaskQueue } from "../board/serial_task_queue.mjs";
 import {
   assertBoardActive,
   isBoardDeleting,
 } from "../persistence/board_lifecycle.mjs";
-import { SerialTaskQueue } from "../board/serial_task_queue.mjs";
-import { capToMaxSize, pruneStaleEntries } from "./bounded_state_map.mjs";
-import { canAccessBoard, canReportOnBoard, canBanOnBoard } from "./policy.mjs";
-import { getBoardUser } from "./presence.mjs";
 import {
-  adminSessionExpiry,
-  adminSessionFromCookie,
-} from "../auth/admin_session.mjs";
+  deleteChatMessage,
+  getChatMessage,
+  readChatHistory,
+  saveChatMessage,
+} from "../persistence/chat_store.mjs";
+import { capToMaxSize, pruneStaleEntries } from "./bounded_state_map.mjs";
+import { canAccessBoard, canBanOnBoard, canReportOnBoard } from "./policy.mjs";
+import { getBoardUser } from "./presence.mjs";
 import { getSocketHeaderValue, getSocketUserSecret } from "./request.mjs";
 import { isTurnstileValidationActive } from "./turnstile.mjs";
 
@@ -140,12 +142,25 @@ export async function handleChatSend(socket, board, config, payload, ack) {
       return ack({ ok: false, error: "chat_unavailable" });
     if (!payload || typeof payload !== "object")
       return ack({ ok: false, error: "chat_invalid" });
-    const input = /** @type {{clientId?: unknown, text?: unknown}} */ (payload);
+    const input =
+      /** @type {{clientId?: unknown, text?: unknown, replyTo?: unknown}} */ (
+        payload
+      );
     const text = normalizeChatText(input.text);
-    if (text === null || !validChatClientId(input.clientId))
+    if (
+      text === null ||
+      !validChatClientId(input.clientId) ||
+      !validChatReplyTo(input.replyTo)
+    )
       return ack({ ok: false, error: "chat_invalid" });
     if (!rateAllowed(config, `send:${board}:${user.ip}`, 5))
       return ack({ ok: false, error: "chat_rate_limited" });
+    // A reply parent must exist in this board's chat store and must not be
+    // deleted. Replying to a reply is flattened to the thread root by the
+    // store; the shape check above already rejects non-positive ids.
+    const replyTo = typeof input.replyTo === "number" ? input.replyTo : null;
+    if (replyTo !== null && !(await getChatMessage(board, config, replyTo)))
+      return ack({ ok: false, error: "chat_invalid" });
     if (
       board === "anonymous" &&
       config.TURNSTILE_SITE_KEY &&
@@ -168,6 +183,7 @@ export async function handleChatSend(socket, board, config, payload, ack) {
         name: `${isAdministrator(socket, config) ? "🌸" : ""}${user.name}`,
         text,
         sentAt: Date.now(),
+        replyTo,
       });
       await assertBoardActive(board, config);
       if (!viewer(socket, board, config))

@@ -51,6 +51,7 @@ export class ReplayModule {
     this.hasAuthoritativeSnapshot = true;
     this.authoritativeSeq = baseline.seq;
     Tools.optimistic.journal.reset();
+    Tools.undo?.clearAll();
     dom.svg.setAttribute("data-wbo-seq", String(baseline.seq));
     dom.svg.setAttribute(
       "data-wbo-readonly",
@@ -88,6 +89,7 @@ export class ReplayModule {
     this.awaitingSnapshot = true;
     this.refreshBaselineBeforeConnect = true;
     Tools.optimistic.journal.reset();
+    Tools.undo?.clearAll();
     this.preSnapshotMessages = [];
     this.incomingBroadcastQueue = [];
     this.processingIncomingBroadcast = false;
@@ -181,7 +183,20 @@ export class ReplayModule {
 
     for (const [index, child] of _children.entries()) {
       await this.handleMessage(child);
-      this.authoritativeSeq = fromSeq + index + 1;
+      const childSeq = fromSeq + index + 1;
+      this.authoritativeSeq = childSeq;
+      // Replay can carry remote changes from a reconnect gap. Own messages
+      // are still in the optimistic journal; everything else counts as a
+      // remote touch for undo conflict checks.
+      const isOwnReplayChild =
+        typeof child.clientMutationId === "string" &&
+        Tools.optimistic.journal.has(child.clientMutationId);
+      if (!isOwnReplayChild) {
+        Tools.undo?.noteRemoteMutation(
+          /** @type {BoardMessage} */ (child),
+          childSeq,
+        );
+      }
     }
     this.completeAuthoritativeReplay(seq);
     return true;
@@ -228,11 +243,12 @@ export class ReplayModule {
       isSequencedBroadcast &&
       replayMessage.socket === Tools.connection.socket?.id;
     if (isOwnSequencedBroadcast && replayMessage.clientMutationId) {
-      Tools.optimistic.promoteMutation(replayMessage.clientMutationId);
+      Tools.optimistic.promoteMutation(replayMessage.clientMutationId, msg.seq);
       Tools.writes.resolveBufferedWrite(replayMessage.clientMutationId);
     }
     if (isSequencedBroadcast && !isOwnSequencedBroadcast) {
       Tools.optimistic.pruneForAuthoritativeMessage(replayMessage);
+      Tools.undo?.noteRemoteMutation(replayMessage, msg.seq);
     }
     if (!isOwnSequencedBroadcast) {
       await this.handleMessage(replayMessage);

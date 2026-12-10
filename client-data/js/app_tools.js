@@ -22,6 +22,7 @@ import { StatusModule } from "./board_status_module.js";
 import { ToolRegistryModule } from "./board_tool_registry_module.js";
 import { TurnstileModule } from "./board_turnstile.js";
 import { UiModule } from "./board_ui_module.js";
+import { UndoModule } from "./board_undo_module.js";
 import { WriteModule } from "./board_write_module.js";
 
 /** @import { AppInitialPreferences, ColorPreset, ServerConfig, SocketHeaders } from "../../types/app-runtime" */
@@ -63,6 +64,7 @@ export function attachFullRuntimeModules(tools, options) {
   tools.replay = new ReplayModule(() => tools, options.logBoardEvent);
   tools.replay.authoritativeSeq = Number(tools.initialAuthoritativeSeq) || 0;
   tools.optimistic = new OptimisticModule(() => tools);
+  tools.undo = new UndoModule(() => tools);
   tools.connection = new ConnectionModule(() => tools, options.logBoardEvent);
   tools.connection.socketIOExtraHeaders = options.socketIOExtraHeaders;
   tools.access = new AccessModule(() => tools);

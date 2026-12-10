@@ -11,7 +11,7 @@ import { MutationType } from "../../js/mutation_type.js";
 export function createStroke(runtime, kind) {
   const element = runtime.board.createSVGElement("polygon");
   const color = runtime.preferences.getColor(),
-    size = runtime.preferences.getSize();
+    size = runtime.preferences.getSizeForTool("paint");
   const opacity = Math.max(
     0.1,
     runtime.preferences.getOpacity() *

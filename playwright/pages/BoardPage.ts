@@ -73,6 +73,12 @@ type DownloadState = {
   hasRect: boolean;
   hasBoardStyles: boolean;
 };
+type UndoState = {
+  undoDepth: number;
+  redoDepth: number;
+  undoDisabled: boolean;
+  redoDisabled: boolean;
+};
 type ReconnectState = { connected: boolean; validated: boolean };
 type WriteStatusState = {
   connected: boolean;
@@ -163,6 +169,213 @@ export class BoardPage {
 
   get statusNotice() {
     return this.page.locator("#boardStatusNotice");
+  }
+
+  get undoButton() {
+    return this.page.locator("#undoButton");
+  }
+
+  get redoButton() {
+    return this.page.locator("#redoButton");
+  }
+
+  async readUndoState(): Promise<UndoState> {
+    return this.page.evaluate(() => {
+      const undo = window.WBOApp.undo;
+      const undoButton = document.getElementById(
+        "undoButton",
+      ) as HTMLButtonElement | null;
+      const redoButton = document.getElementById(
+        "redoButton",
+      ) as HTMLButtonElement | null;
+      return {
+        undoDepth: undo?.undoStack.length ?? -1,
+        redoDepth: undo?.redoStack.length ?? -1,
+        undoDisabled: undoButton?.disabled ?? true,
+        redoDisabled: redoButton?.disabled ?? true,
+      };
+    });
+  }
+
+  async waitForUndoDepth(depth: number) {
+    await expect
+      .poll(async () => (await this.readUndoState()).undoDepth)
+      .toBe(depth);
+  }
+
+  async pressUndo() {
+    await this.page.keyboard.press("Control+z");
+  }
+
+  async pressRedo() {
+    await this.page.keyboard.press("Control+Shift+z");
+  }
+
+  async clickUndoButton() {
+    await this.undoButton.click();
+  }
+
+  async clickRedoButton() {
+    await this.redoButton.click();
+  }
+
+  /**
+   * Draw a pencil stroke with real mouse events so the tool press/release
+   * gesture hooks fire.
+   */
+  async drawPencilByMouse(points: Point[]) {
+    if (points.length === 0) return;
+    await this.selectTool("pencil");
+    const first = points[0];
+    if (!first) return;
+    await this.page.mouse.move(first.x, first.y);
+    await this.page.mouse.down();
+    for (const point of points.slice(1)) {
+      await this.page.mouse.move(point.x, point.y, { steps: 5 });
+    }
+    await this.page.mouse.up();
+    await expect(this.page.locator("#drawingArea path")).toHaveCount(1);
+  }
+
+  /**
+   * Draw a rectangle with real mouse events so the tool press/release
+   * gesture hooks fire, and return its id.
+   */
+  async drawRectangleByMouse(
+    start: Point,
+    end: Point,
+    expectedCount = 1,
+  ): Promise<string> {
+    // Clicking the active tool's button toggles its secondary mode, so
+    // only select the rectangle when it is not already active.
+    const active = await this.readActiveToolState();
+    if (active.tool !== "rectangle") {
+      await this.selectTool("rectangle");
+    }
+    await this.page.mouse.move(start.x, start.y);
+    await this.page.mouse.down();
+    await this.page.mouse.move(end.x, end.y, { steps: 5 });
+    await this.page.mouse.up();
+    await expect(this.page.locator("#drawingArea rect")).toHaveCount(
+      expectedCount,
+    );
+    return this.page.evaluate(
+      () =>
+        document
+          .querySelector("#drawingArea rect:last-of-type")
+          ?.getAttribute("id") ?? "",
+    );
+  }
+
+  /**
+   * Duplicate the given rectangle via the hand selection buttons and return
+   * the ids of both copies (original first).
+   */
+  async duplicateSelection(id: string): Promise<string[]> {
+    await this.waitForBoardWritable();
+    // The hand selector can be deactivated by an intervening move or undo,
+    // so make sure it is active before selecting.
+    let active = await this.readActiveToolState();
+    if (active.tool !== "hand") {
+      await this.selectTool("hand");
+      active = await this.readActiveToolState();
+    }
+    if (!active.secondary) {
+      await this.tool("hand").click();
+    }
+    await expect
+      .poll(async () => (await this.readActiveToolState()).secondary)
+      .toBe(true);
+    await this.page.evaluate(
+      ({ targetId }) => {
+        const rect = document.getElementById(targetId);
+        if (!(rect instanceof SVGGraphicsElement)) {
+          throw new Error(`Missing rectangle ${targetId}`);
+        }
+        const tool = window.WBOApp.toolRegistry.current;
+        if (!tool || tool.name !== "hand" || tool.secondary?.active !== true) {
+          throw new Error("Hand selector is not active");
+        }
+        const bbox = rect.getBBox();
+        const x = bbox.x + bbox.width / 2;
+        const y = bbox.y + bbox.height / 2;
+        const event = new MouseEvent("mousedown", {
+          bubbles: true,
+          cancelable: true,
+        });
+        Object.defineProperty(event, "target", { value: rect });
+        tool.listeners.press?.(x, y, event, false);
+        tool.listeners.release?.(x, y, event, false);
+      },
+      { targetId: id },
+    );
+    await expect(this.page.locator("#selectionButton-duplicate")).toBeVisible();
+    await this.page.locator("#selectionButton-duplicate").click();
+    await expect(this.page.locator("#drawingArea rect")).toHaveCount(2);
+    return this.page.evaluate(() =>
+      Array.from(document.querySelectorAll("#drawingArea rect")).map(
+        (rect) => rect.id,
+      ),
+    );
+  }
+
+  /**
+   * Whole-delete every shape under the given client points with one eraser
+   * swipe (real mouse events, so the gesture groups into one undo action).
+   * The eraser must be in whole-delete mode; partial-erase mode is toggled
+   * off first if it is active.
+   */
+  async eraseWholeWithMouse(points: Point[]) {
+    if (points.length === 0) return;
+    await this.selectTool("eraser");
+    const mode = await this.readActiveToolState();
+    if (mode.mode === "partial_eraser") {
+      await this.tool("eraser").click();
+    }
+    await expect
+      .poll(async () => (await this.readActiveToolState()).mode)
+      .toBe("eraser");
+    const first = points[0];
+    if (!first) return;
+    await this.page.mouse.move(first.x, first.y);
+    await this.page.mouse.down();
+    for (const point of points.slice(1)) {
+      await this.page.mouse.move(point.x, point.y, { steps: 5 });
+    }
+    await this.page.mouse.up();
+  }
+
+  /**
+   * A point on the top stroke of a hollow rectangle. Rectangle interiors
+   * have fill="none", so the center is not hittable — the eraser only
+   * deletes when the pointer is over the painted stroke.
+   */
+  async rectStrokePoint(selector: string): Promise<Point> {
+    return this.page
+      .locator(selector)
+      .first()
+      .evaluate((rect) => {
+        const box = rect.getBoundingClientRect();
+        const strokeWidth = Number(rect.getAttribute("stroke-width") ?? 10);
+        return {
+          x: box.x + box.width / 2,
+          y: box.y + strokeWidth / 2,
+        };
+      });
+  }
+
+  /** Top-stroke point of every rectangle on the board, in paint order. */
+  async rectStrokePoints(): Promise<Point[]> {
+    return this.page.evaluate(() =>
+      Array.from(document.querySelectorAll("#drawingArea rect")).map((rect) => {
+        const box = rect.getBoundingClientRect();
+        const strokeWidth = Number(rect.getAttribute("stroke-width") ?? 10);
+        return {
+          x: box.x + box.width / 2,
+          y: box.y + strokeWidth / 2,
+        };
+      }),
+    );
   }
 
   buildBoardUrl(boardName: string, options: BoardUrlOptions = {}) {
@@ -997,7 +1210,9 @@ window.turnstile = {
     await this.page.evaluate(
       ({ drawColor, drawStart, drawEnd, drawSize }) => {
         window.WBOApp.preferences.setColor(drawColor);
-        window.WBOApp.preferences.setSize(drawSize);
+        // Rectangles use the shared slot; set it directly so the size
+        // does not land on the pencil or eraser slot instead.
+        window.WBOApp.preferences.setSizeForTool("rectangle", drawSize);
         window.WBOApp.toolRegistry.change("rectangle");
         const tool = window.WBOApp.toolRegistry.current;
         if (!tool) throw new Error("Missing current tool");

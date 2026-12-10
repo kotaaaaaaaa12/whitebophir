@@ -1,12 +1,15 @@
 /** @import { AppInitialPreferences, ColorPreset } from "../../types/app-runtime" */
 import { normalizeDisplayName } from "./display_name.js";
+import { clampSize } from "./message_limits.js";
 
 export const LOCAL_STORAGE_DISPLAY_NAME_KEY = "wbo.displayName";
+export const LOCAL_STORAGE_TOOL_SIZES_KEY = "wbo.toolSizes.v1";
 
 const DEFAULT_INITIAL_SIZE = 40;
 const DEFAULT_INITIAL_OPACITY = 1;
 const LOCAL_STORAGE_COLOR_KEY = "wbo.currentColor";
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const TOOL_SIZE_KEYS = ["pencil", "eraser"];
 
 export const DEFAULT_COLOR_PRESETS = [
   { color: "#001f3f", key: "1" },
@@ -94,17 +97,65 @@ export function saveStoredColorPreference(color) {
 }
 
 /**
+ * Reads the persisted per-tool sizes. Malformed JSON, a non-object payload,
+ * or a non-finite slot value falls back to no stored value for that slot.
+ * @returns {Partial<Record<"pencil" | "eraser", number>>}
+ */
+export function readStoredToolSizes() {
+  const storage = getLocalStorage();
+  if (!storage) return {};
+  try {
+    const parsed = JSON.parse(
+      storage.getItem(LOCAL_STORAGE_TOOL_SIZES_KEY) ?? "null",
+    );
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    /** @type {Partial<Record<"pencil" | "eraser", number>>} */
+    const sizes = {};
+    for (const key of TOOL_SIZE_KEYS) {
+      const value = parsed[key];
+      if (typeof value === "number" && Number.isFinite(value)) {
+        sizes[/** @type {"pencil" | "eraser"} */ (key)] = clampSize(value);
+      }
+    }
+    return sizes;
+  } catch {
+    return {};
+  }
+}
+
+/** @param {{pencil: number, eraser: number}} toolSizes */
+export function saveStoredToolSizes(toolSizes) {
+  const storage = getLocalStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(
+      LOCAL_STORAGE_TOOL_SIZES_KEY,
+      JSON.stringify({
+        pencil: clampSize(toolSizes.pencil),
+        eraser: clampSize(toolSizes.eraser),
+      }),
+    );
+  } catch {
+    // Ignore browsers that make localStorage unavailable.
+  }
+}
+
+/**
  * @param {ColorPreset[]} colorPresets
  * @returns {AppInitialPreferences}
  */
 export function createInitialPreferences(colorPresets = DEFAULT_COLOR_PRESETS) {
   const storedColor = readStoredColorPreference();
+  const toolSizes = readStoredToolSizes();
   if (storedColor) {
     return {
       tool: "hand",
       color: storedColor,
       size: DEFAULT_INITIAL_SIZE,
       opacity: DEFAULT_INITIAL_OPACITY,
+      toolSizes,
     };
   }
   const colorIndex = (Math.random() * colorPresets.length) | 0;
@@ -114,5 +165,6 @@ export function createInitialPreferences(colorPresets = DEFAULT_COLOR_PRESETS) {
     color: initialPreset?.color || "#001f3f",
     size: DEFAULT_INITIAL_SIZE,
     opacity: DEFAULT_INITIAL_OPACITY,
+    toolSizes,
   };
 }

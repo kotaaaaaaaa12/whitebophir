@@ -3,9 +3,10 @@ import { CATALOG_PAGE_SIZE } from "../client-data/js/board_catalog_constants.js"
 import { decodeAndValidateBoardName } from "../client-data/js/board_name.js";
 import {
   CHAT_PAGE_SIZE,
-  validChatInput,
-  validChatCursor,
   type ChatMessage,
+  truncateChatReplyText,
+  validChatCursor,
+  validChatInput,
 } from "../client-data/js/chat_protocol.js";
 
 interface Entry {
@@ -72,6 +73,7 @@ export class WhiteboardStorage extends DurableObject<Env> {
       id INTEGER PRIMARY KEY AUTOINCREMENT, board TEXT NOT NULL,
       author TEXT NOT NULL, client_id TEXT NOT NULL,
       name TEXT NOT NULL, text TEXT NOT NULL, sentAt INTEGER NOT NULL,
+      reply_to INTEGER, reply_name TEXT, reply_text TEXT,
       UNIQUE(board, author, client_id)
     ); CREATE INDEX IF NOT EXISTS chat_board_id ON chat_messages(board, id
     ); CREATE TABLE IF NOT EXISTS chat_deleted (
@@ -86,6 +88,23 @@ export class WhiteboardStorage extends DurableObject<Env> {
       seq INTEGER NOT NULL, entry TEXT NOT NULL,
       PRIMARY KEY(board, checkpoint, through_seq, seq)
     );`);
+    // Migrate Durable Object databases created before the reply columns
+    // shipped; CREATE TABLE IF NOT EXISTS alone cannot add them.
+    const chatColumns = new Set(
+      this.ctx.storage.sql
+        .exec<{ name: string }>("PRAGMA table_info(chat_messages)")
+        .toArray()
+        .map((column) => column.name),
+    );
+    for (const [column, type] of [
+      ["reply_to", "INTEGER"],
+      ["reply_name", "TEXT"],
+      ["reply_text", "TEXT"],
+    ] as const)
+      if (!chatColumns.has(column))
+        this.ctx.storage.sql.exec(
+          `ALTER TABLE chat_messages ADD COLUMN ${column} ${type}`,
+        );
   }
 
   // Only the Container's outbound handler calls this object. The public Worker
@@ -226,7 +245,7 @@ export class WhiteboardStorage extends DurableObject<Env> {
           return new Response("Invalid chat cursor", { status: 400 });
         const rows = this.ctx.storage.sql
           .exec<ChatMessage>(
-            "SELECT id, name, text, sentAt FROM chat_messages WHERE board = ? AND id < ? ORDER BY id DESC LIMIT ?",
+            "SELECT id, name, text, sentAt, reply_to AS replyTo, reply_name AS replyName, reply_text AS replyText FROM chat_messages WHERE board = ? AND id < ? ORDER BY id DESC LIMIT ?",
             name,
             before,
             CHAT_PAGE_SIZE + 1,
@@ -262,19 +281,54 @@ export class WhiteboardStorage extends DurableObject<Env> {
             .toArray().length
         )
           return new Response("Chat message deleted", { status: 409 });
+        // Resolve the reply here, not from client-supplied snapshot fields:
+        // the snapshot is taken from the stored parent at send time. Replies
+        // are single-level: replying to a reply attaches to the same root.
+        let reply: {
+          replyTo: number;
+          replyName: string;
+          replyText: string;
+        } | null = null;
+        if (input.replyTo !== undefined && input.replyTo !== null) {
+          const findParent = (id: number) =>
+            this.ctx.storage.sql
+              .exec<{
+                id: number;
+                name: string;
+                text: string;
+                replyTo: number | null;
+              }>(
+                "SELECT id, name, text, reply_to AS replyTo FROM chat_messages WHERE board = ? AND id = ?",
+                name,
+                id,
+              )
+              .toArray()[0];
+          const parent = findParent(input.replyTo);
+          const root = parent?.replyTo ? findParent(parent.replyTo) : parent;
+          if (!root)
+            return new Response("Invalid chat parent", { status: 400 });
+          reply = {
+            replyTo: root.id,
+            replyName: root.name,
+            replyText: truncateChatReplyText(root.text),
+          };
+        }
         const message = this.ctx.storage.transactionSync(() => {
           this.ctx.storage.sql.exec(
-            "INSERT OR IGNORE INTO chat_messages (board, author, client_id, name, text, sentAt) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO chat_messages (board, author, client_id, name, text, sentAt, reply_to, reply_name, reply_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             name,
             input.author,
             input.clientId,
             input.name,
             input.text,
             input.sentAt,
+            reply?.replyTo ?? null,
+            reply?.replyName ?? null,
+            reply?.replyText ?? null,
           );
           return this.ctx.storage.sql
             .exec<ChatMessage>(
-              "SELECT id, name, text, sentAt FROM chat_messages WHERE board = ? AND author = ? AND client_id = ?",
+              "SELECT id, name, text, sentAt, reply_to AS replyTo, reply_name AS replyName, reply_text AS replyText FROM chat_messages WHERE board = ? AND author = ? AND client_id = ?",
               name,
               input.author,
               input.clientId,

@@ -1250,6 +1250,39 @@ select {
   display: none;
 }
 
+/* Undo/redo history buttons: same compact square chrome as the tools. */
+#editHistory li {
+  list-style-type: none;
+}
+
+.history-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--board-control-size);
+  height: var(--board-control-size);
+  padding: 0;
+  border: 1px solid var(--board-control-border);
+  border-radius: var(--board-control-radius);
+  background: var(--board-control-bg);
+  box-shadow: var(--board-control-shadow);
+  color: #111827;
+  cursor: pointer;
+}
+
+.history-button:not(:disabled):hover {
+  border-color: var(--board-control-border-strong);
+}
+
+.history-button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.history-button svg {
+  display: block;
+}
+
 #menu .tool:hover {
   max-width: 100%;
 }
@@ -1816,6 +1849,72 @@ text {
 }
 .board-chat-delete svg {
   pointer-events: none;
+}
+.board-chat-messages li.board-chat-message-replyable {
+  position: relative;
+  padding-right: 32px;
+}
+.board-chat-messages li.board-chat-message-manageable {
+  padding-right: 64px;
+}
+.board-chat-messages li.board-chat-message-reply {
+  margin-inline-start: 16px;
+  padding-inline-start: 8px;
+  border-inline-start: 2px solid #d9dde3;
+}
+.board-chat-quote {
+  margin: 0 0 4px;
+  padding: 4px 6px;
+  border-radius: 2px;
+  background: #f3f4f6;
+  color: #667085;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.board-chat-quote bdi {
+  font-weight: 600;
+  color: #374151;
+}
+.board-chat-quote-deleted {
+  display: block;
+  font-style: italic;
+}
+.board-chat-panel .board-chat-reply {
+  position: absolute;
+  right: 0;
+  top: 6px;
+  padding: 5px;
+  min-width: 28px;
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+}
+.board-chat-message-manageable .board-chat-reply {
+  right: 32px;
+}
+.board-chat-reply-strip {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px;
+  border: 1px solid #d9dde3;
+  border-radius: 2px;
+  background: #f3f4f6;
+  color: #374151;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.board-chat-reply-strip[hidden] {
+  display: none;
+}
+.board-chat-reply-strip span {
+  flex: 1;
+  min-width: 0;
+}
+.board-chat-reply-strip button {
+  flex: none;
+  padding: 2px 6px;
 }
 
 /* Additional painting controls share the existing compact toolbar surfaces. */

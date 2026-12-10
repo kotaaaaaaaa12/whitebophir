@@ -54,6 +54,7 @@ export class AccessModule {
     Tools.toolRegistry.syncRenderedToolAvailability();
     Tools.toolRegistry.syncDrawToolAvailability(true);
     Tools.presence.schedulePresenceRender();
+    Tools.undo?.syncToolbarButtons();
 
     if (
       Tools.toolRegistry.current &&

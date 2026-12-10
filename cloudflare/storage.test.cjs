@@ -933,9 +933,25 @@ test("chat history survives storage restarts, isolates boards, paginates without
     assert.deepEqual(Object.keys(first).sort(), [
       "id",
       "name",
+      "replyName",
+      "replyText",
+      "replyTo",
       "sentAt",
       "text",
     ]);
+    const replyInput = input("reply to message 0");
+    const reply = await (
+      await post("chat-a", { ...replyInput, replyTo: first.id })
+    ).json();
+    assert.equal(reply.replyTo, first.id);
+    assert.equal(reply.replyName, "こた");
+    assert.equal(reply.replyText, "message 0");
+    assert.deepEqual(
+      await (
+        await post("chat-a", { ...replyInput, text: "retry changed" })
+      ).json(),
+      reply,
+    );
     for (let i = 1; i < 103; i++)
       assert.equal((await post("chat-a", input(`message ${i}`))).status, 200);
     assert.deepEqual(
@@ -977,7 +993,7 @@ test("chat history survives storage restarts, isolates boards, paginates without
     const oldest = await get(`chat-a?before=${older.nextBefore}`);
     assert.deepEqual(
       [recent.messages.length, older.messages.length, oldest.messages.length],
-      [50, 50, 3],
+      [50, 50, 4],
     );
     assert.equal(oldest.nextBefore, null);
     assert.equal(
@@ -986,10 +1002,14 @@ test("chat history survives storage restarts, isolates boards, paginates without
           (m) => m.id,
         ),
       ).size,
-      103,
+      104,
     );
     assert.equal(recent.messages.at(-1).text, "message 102");
     assert.equal(oldest.messages[0].text, "message 0");
+    assert.deepEqual(
+      oldest.messages.find((m) => m.id === reply.id),
+      reply,
+    );
     assert.equal((await get("chat-b")).messages[0].text, "another board");
     assert.deepEqual(
       (await (await storage.dispatchFetch("http://wbo.storage/catalog")).json())
@@ -1071,6 +1091,17 @@ test("chat message deletion survives restart, removes content, is scoped by boar
     const other = await (
       await post("chat-delete-b", { ...input, text: "keep" })
     ).json();
+    const reply = await (
+      await post("chat-delete-a", {
+        ...input,
+        clientId: randomUUID(),
+        text: "reply survives",
+        replyTo: message.id,
+      })
+    ).json();
+    assert.equal(reply.replyTo, message.id);
+    assert.equal(reply.replyName, "Peer");
+    assert.equal(reply.replyText, "remove this body");
     assert.equal(await (await remove("chat-delete-a", other.id)).json(), false);
     assert.equal((await remove("chat-delete-a", "bad")).status, 400);
     let finish;
@@ -1110,14 +1141,18 @@ test("chat message deletion survives restart, removes content, is scoped by boar
     await storage.dispose();
     storage = await createStorage(dir);
     assert.equal((await post("chat-delete-a", input)).status, 409);
-    assert.equal(
-      (
-        await (
-          await storage.dispatchFetch("http://wbo.storage/chat/chat-delete-a")
-        ).json()
-      ).messages.length,
-      0,
-    );
+    // Deleting the parent never cascade-deletes its replies: the reply
+    // stays, with the snapshot of the removed parent.
+    const remaining = (
+      await (
+        await storage.dispatchFetch("http://wbo.storage/chat/chat-delete-a")
+      ).json()
+    ).messages;
+    assert.equal(remaining.length, 1);
+    assert.equal(remaining[0].text, "reply survives");
+    assert.equal(remaining[0].replyTo, message.id);
+    assert.equal(remaining[0].replyName, "Peer");
+    assert.equal(remaining[0].replyText, "remove this body");
     assert.equal(
       (
         await (

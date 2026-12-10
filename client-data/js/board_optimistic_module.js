@@ -133,9 +133,14 @@ export class OptimisticModule {
     });
   }
 
-  /** @param {string} clientMutationId */
-  promoteMutation(clientMutationId) {
-    if (this.journal.promote(clientMutationId).length === 0) return;
+  /**
+   * Promotes a pending entry once the server accepts it, recording the
+   * server-assigned sequence so undo can tell confirmed actions apart.
+   * @param {string} clientMutationId
+   * @param {number} [serverSeq]
+   */
+  promoteMutation(clientMutationId, serverSeq) {
+    if (this.journal.promote(clientMutationId, serverSeq).length === 0) return;
   }
 
   /**
@@ -162,6 +167,10 @@ export class OptimisticModule {
     const rejected = this.journal.reject(clientMutationId);
     this.applyRejectedEntries(rejected);
     this.notifyRejectedTools(rejected, reason);
+    // A rejected forward never happened, so there is nothing to undo.
+    this.getTools().undo?.dropActionsForClientMutationIds(
+      rejected.map((entry) => entry.clientMutationId),
+    );
   }
 
   /** @param {BoardMessage} message */

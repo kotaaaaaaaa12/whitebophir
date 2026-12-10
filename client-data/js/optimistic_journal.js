@@ -13,6 +13,7 @@ function createEntry(entry) {
     dependencyItemIds: new Set(entry.dependencyItemIds ?? []),
     rollback: entry.rollback,
     message: entry.message,
+    serverSeq: entry.serverSeq === undefined ? undefined : entry.serverSeq,
   };
 }
 
@@ -23,6 +24,27 @@ export function createOptimisticJournal() {
   const latestMutationIdsByItemId = new Map();
   /** @type {string[]} */
   let order = [];
+  // Promoted entries: accepted by the server, no longer pending rollback,
+  // but kept (with the server seq) so undo can tell whether an action was
+  // confirmed and at which sequence. Capped; oldest entries are dropped.
+  /** @type {Map<string, OptimisticJournalEntry>} */
+  const promoted = new Map();
+  /** @type {string[]} */
+  let promotedOrder = [];
+  const MAX_PROMOTED_ENTRIES = 200;
+
+  /**
+   * @param {string} clientMutationId
+   * @returns {OptimisticJournalEntry | undefined}
+   */
+  function takePendingEntry(clientMutationId) {
+    const entry = entries.get(clientMutationId);
+    if (!entry) return undefined;
+    removeEntryFromIndexes(entry);
+    entries.delete(clientMutationId);
+    order = order.filter((id) => id !== clientMutationId);
+    return entry;
+  }
 
   /**
    * @param {OptimisticJournalEntry} entry
@@ -124,13 +146,73 @@ export function createOptimisticJournal() {
       return nextEntry;
     },
     /**
+     * Promotes a pending entry: it leaves the rollback indexes and is kept
+     * with the server-assigned sequence so later undo checks can see it.
      * @param {string} clientMutationId
+     * @param {number} [serverSeq]
      * @returns {OptimisticJournalEntry[]}
      */
-    promote(clientMutationId) {
-      return entries.has(clientMutationId)
-        ? removeEntries(new Set([clientMutationId]))
-        : [];
+    promote(clientMutationId, serverSeq) {
+      const entry = takePendingEntry(clientMutationId);
+      if (!entry) return [];
+      const promotedEntry = createEntry({
+        affectedIds: entry.affectedIds,
+        dependsOn: entry.dependsOn,
+        dependencyItemIds: entry.dependencyItemIds,
+        rollback: entry.rollback,
+        message: entry.message,
+        serverSeq: serverSeq === undefined ? entry.serverSeq : serverSeq,
+      });
+      promoted.set(clientMutationId, promotedEntry);
+      promotedOrder = promotedOrder.filter((id) => id !== clientMutationId);
+      promotedOrder.push(clientMutationId);
+      while (promotedOrder.length > MAX_PROMOTED_ENTRIES) {
+        const oldest = promotedOrder.shift();
+        if (oldest !== undefined) promoted.delete(oldest);
+      }
+      return [promotedEntry];
+    },
+    /**
+     * @param {string} clientMutationId
+     * @returns {boolean}
+     */
+    has(clientMutationId) {
+      return entries.has(clientMutationId) || promoted.has(clientMutationId);
+    },
+    /**
+     * @param {string} clientMutationId
+     * @returns {number | undefined}
+     */
+    promotedSeqForClientMutationId(clientMutationId) {
+      return promoted.get(clientMutationId)?.serverSeq;
+    },
+    /**
+     * @param {string} itemId
+     * @returns {number | undefined}
+     */
+    lastPromotedSeqForItem(itemId) {
+      let lastSeq;
+      for (const id of promotedOrder) {
+        const entry = promoted.get(id);
+        if (
+          entry &&
+          entry.serverSeq !== undefined &&
+          entry.affectedIds.has(itemId)
+        ) {
+          lastSeq =
+            lastSeq === undefined
+              ? entry.serverSeq
+              : Math.max(lastSeq, entry.serverSeq);
+        }
+      }
+      return lastSeq;
+    },
+    /** @returns {OptimisticJournalEntry[]} */
+    promotedList() {
+      return promotedOrder.flatMap((clientMutationId) => {
+        const entry = promoted.get(clientMutationId);
+        return entry ? [entry] : [];
+      });
     },
     /**
      * @param {string} clientMutationId
@@ -168,6 +250,26 @@ export function createOptimisticJournal() {
         }
       }
       expandRejectedIds(rejectedIds);
+      // Promoted entries for the same items are no longer a sound basis
+      // for undo either; drop them silently (they need no rollback).
+      const invalidatedPromotedIds = promotedOrder.filter((id) => {
+        const entry = promoted.get(id);
+        if (!entry) return false;
+        for (const affectedId of entry.affectedIds) {
+          if (invalidatedIdSet.has(affectedId)) return true;
+        }
+        for (const dependencyItemId of entry.dependencyItemIds) {
+          if (invalidatedIdSet.has(dependencyItemId)) return true;
+        }
+        return false;
+      });
+      for (const id of invalidatedPromotedIds) promoted.delete(id);
+      if (invalidatedPromotedIds.length > 0) {
+        const invalidatedPromotedIdSet = new Set(invalidatedPromotedIds);
+        promotedOrder = promotedOrder.filter(
+          (id) => !invalidatedPromotedIdSet.has(id),
+        );
+      }
       return removeEntries(rejectedIds);
     },
     /**
@@ -193,6 +295,8 @@ export function createOptimisticJournal() {
       entries.clear();
       latestMutationIdsByItemId.clear();
       order = [];
+      promoted.clear();
+      promotedOrder = [];
       return pending;
     },
     list,

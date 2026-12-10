@@ -389,6 +389,53 @@ Important files:
   [server/socket/replay.mjs](./server/socket/replay.mjs), and
   [server/socket/broadcasts.mjs](./server/socket/broadcasts.mjs).
 
+## board chat
+
+Board chat is a flat message list with single-level reply threads, served
+over separate Socket.IO events — not the board `broadcast` channel. Events
+live in [socket_events.js](./client-data/js/socket_events.js):
+`CHAT_HISTORY` (paged, 50 messages per page, `before` cursor),
+`CHAT_SEND`, `CHAT_DELETE`, `CHAT_DELETED`, and `CHAT_MESSAGE`. The client
+panel is [board_chat.js](./client-data/js/board_chat.js); the shared wire
+shape and validation are in
+[chat_protocol.js](./client-data/js/chat_protocol.js) (`ChatMessage`,
+`ChatInput`, `CHAT_PAGE_SIZE = 50`, `CHAT_MAX_LENGTH = 1000`).
+Server handlers are in [chat.mjs](./server/socket/chat.mjs): sends are rate
+limited to 5 per 10s per IP, history to 20, deletes to 20, and only
+administrators can delete. A retry of the same `clientId` returns the same
+stored message id.
+
+Persistence is [chat_store.mjs](./server/persistence/chat_store.mjs): one
+SQLite file per board (`board-<name>.chat.sqlite`) with a `messages` table
+(`id`, `author`, `client_id`, `name`, `text`, `sent_at`, plus the reply
+columns below) and a `deleted_messages` table that records deletes so a
+delayed retry cannot resurrect a removed message. The Cloudflare mirror in
+[storage.ts](./cloudflare/storage.ts) keeps the same tables, the same
+`UNIQUE(board, author, client_id)` dedup, and the same `GET`/`POST`/`DELETE`
+`/chat/:board` handlers; change one side only together with the other.
+
+Replies use `replyTo`, the parent chat message numeric id, nullable. Threads
+are single-level only: replying to a reply is flattened to the thread root,
+on the server (local store and cloud `POST` both resolve the root) and in
+the client (`startReply` targets the root). The server rejects an unknown or
+deleted parent with `chat_invalid`. Each reply stores a quote snapshot taken
+from the stored root at send time — `reply_name` and `reply_text`, truncated
+to `CHAT_REPLY_SNAPSHOT_LENGTH` (120 code points, see
+`truncateChatReplyText`) — so a reply still renders its quote when the parent
+is outside the loaded 50-message page. Clients never supply the snapshot;
+the server computes it.
+
+The reply columns were added after the `messages` table shipped, so
+`CREATE TABLE IF NOT EXISTS` alone does not migrate existing board SQLite
+files or Durable Object databases. Both stores run an explicit idempotent
+migration guarded by `PRAGMA table_info` that `ALTER TABLE … ADD COLUMN`
+each missing `reply_to` / `reply_name` / `reply_text` column.
+
+Deleting a parent never cascade-deletes its replies: only administrators can
+delete, and the delete removes just that row (recorded in
+`deleted_messages` / `chat_deleted`). Replies stay in place and render with
+their snapshot plus a deleted-parent marker.
+
 ## persisted board file format
 
 Persisted boards are SVG documents. The root SVG carries `data-wbo-format`,
@@ -447,6 +494,61 @@ Important files:
   and boot payloads must remain before the streamed board markup.
 - All user-visible strings MUST be localized via `Tools.i18n`. All [translation keys](server/http/translations.json) MUST have a carefully designed, natural sounding, context-aware version in ALL supported languages.
 - The shared moderation rule list lives in [client-data/js/moderation_rules.js](./client-data/js/moderation_rules.js). It defines rule identity, icon files, translation key references, and the moderation-appeal URL. Rule SVG icons live in [client-data/rules/](./client-data/rules/). The `/rules` page, the moderation-action dialog, and the banned disconnect notice all read metadata from this single source.
+
+## undo v1
+
+Undo is client-side only, own actions only, and session-only. There is no
+new server message type: undo and redo send inverse/forward messages reusing
+mutation codes 1-7 through `WriteModule.drawAndSend`
+([board_undo_module.js](./client-data/js/board_undo_module.js), wired in
+[app_tools.js](./client-data/js/app_tools.js) alongside the optimistic,
+write, and replay modules).
+
+- One undo action is one user gesture: pencil press→release, shape
+  press→release, a hand drag, a text session, one whole-delete eraser swipe,
+  or one hand delete/duplicate batch. Gesture boundaries come from the
+  mounted-tool press/release wrappers in
+  [board_tool_registry_module.js](./client-data/js/board_tool_registry_module.js);
+  only the current tool opens or closes a gesture — the always-on cursor
+  tool keeps its listeners attached alongside the active tool, so its
+  press/release are ignored for undo. A text session also closes its group
+  in the text tool's `stopEdit` (Escape, Enter, a new press, a tool switch,
+  or a rejected/deleted edit), so the toolbar undo button enables as soon
+  as the session ends instead of waiting for the next gesture. Messages
+  that continue the same item (same CREATE id, then its APPENDs or UPDATEs)
+  also merge without a gesture.
+- Inverse map: CREATE→DELETE id, COPY→DELETE newid, UPDATE shape/hand/text→
+  UPDATE with the values snapshotted at gesture start, APPEND pencil
+  stroke→DELETE the whole parent line, BATCH→reverse children in reverse
+  order, DELETE→recreate the item from its pre-delete snapshot
+  (`outerHTML` parsed back into a CREATE, plus APPENDs for pencil points, an
+  UPDATE for text content, a transform UPDATE, and eraser UPDATEs for
+  partial-erase holes). Inverse DELETEs are batched hand-style where
+  possible so a long eraser-swipe undo goes out as few buffered writes and
+  the local rate limiter defers them instead of half-applying.
+- Excluded from undo v1: Clear (type 6; the server keeps no snapshot to
+  restore, and clearing drops the undo/redo stacks, local or remote) and
+  partial erase (eraser UPDATEs with an `erasure` are append-only with no
+  removal path, so there is no inverse to send).
+- Conflict safety: the optimistic journal
+  ([optimistic_journal.js](./client-data/js/optimistic_journal.js)) keeps
+  promoted entries with their server sequence. Each undo action records
+  `baseSeq` (the authoritative sequence when the gesture started); before
+  undoing or redoing, the undo module checks the newest remote sequence
+  that touched each affected item (from received broadcasts in
+  [board_replay_module.js](./client-data/js/board_replay_module.js)). If
+  another user touched, moved, or deleted an affected item since `baseSeq`,
+  or a remote Clear arrived, that undo/redo is aborted with a toast and the
+  entry is dropped — never a blind overwrite. Redo is also cleared on a new
+  local action or a remote touch of a redo item. The undo/redo stacks are
+  capped at 50 actions.
+- Keys and buttons: Ctrl/Cmd+Z undoes, Ctrl/Cmd+Shift+Z and Ctrl/Cmd+Y
+  redo, bound in [board_shell_module.js](./client-data/js/board_shell_module.js)
+  before the style shortcuts' ctrl/meta early-return and guarded by
+  `isTextEntryTarget` so text editing keeps native undo. The toolbar undo/redo
+  buttons in [board.html](./client-data/board.html) are disabled when their
+  stack is empty or the user cannot edit. Plain `z` still switches to the
+  zoom tool: `addToolShortcut` ignores modifier combinations.
 
 ## hot paths
 

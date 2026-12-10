@@ -96,7 +96,8 @@ for (const kind of ["graphite", "marker", "brush"])
     );
     await page.evaluate(() => {
       window.WBOApp.preferences.setColor("#123456");
-      window.WBOApp.preferences.setSize(30);
+      // Brush strokes use the shared slot, not the pencil size.
+      window.WBOApp.preferences.setSizeForTool("paint", 30);
     });
     const start = await point(page, 150, 400),
       end = await point(page, 300, 400);
@@ -514,7 +515,8 @@ for (const kind of ["graphite", "marker", "brush"])
       "true",
     );
     await page.evaluate(() => {
-      window.WBOApp.preferences.setSize(60);
+      // Brush strokes use the shared slot, not the pencil size.
+      window.WBOApp.preferences.setSizeForTool("paint", 60);
       window.WBOApp.preferences.setColor("#ff0000");
     });
     async function coverage(target: Page) {

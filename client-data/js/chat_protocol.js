@@ -1,11 +1,18 @@
 export const CHAT_PAGE_SIZE = 50;
 export const CHAT_MAX_LENGTH = 1000;
+// Quote snapshot kept on a reply so it still renders when the parent message
+// is outside the loaded history page. Counted in code points, like the
+// CHAT_MAX_LENGTH check in normalizeChatText.
+export const CHAT_REPLY_SNAPSHOT_LENGTH = 120;
 const FORBIDDEN_CHARACTERS = /[\p{Cc}\u202a-\u202e\u2066-\u2069]/u;
 
-/** @typedef {{id: number, name: string, text: string, sentAt: number}} ChatMessage */
+/**
+ * A reply targets a top-level message only (single-level threads). replyTo is
+ * the parent message id, or null/omitted for a top-level message.
+ * @typedef {{id: number, name: string, text: string, sentAt: number, replyTo?: number | null, replyName?: string | null, replyText?: string | null}} ChatMessage */
 /** @typedef {ChatMessage & {own?: boolean}} ChatLiveMessage */
 /** @typedef {{messages: ChatMessage[], nextBefore: number | null}} ChatPage */
-/** @typedef {{author: string, clientId: string, name: string, text: string, sentAt: number}} ChatInput */
+/** @typedef {{author: string, clientId: string, name: string, text: string, sentAt: number, replyTo?: number | null}} ChatInput */
 /** @typedef {{ok: true, message: ChatMessage} | {ok: false, error: string}} ChatSendResult */
 /** @typedef {{ok: true, id: number} | {ok: false, error: string}} ChatDeleteResult */
 /** @typedef {({ok: true, canDelete?: boolean} & ChatPage) | {ok: false, error: string}} ChatHistoryResult */
@@ -22,6 +29,23 @@ export function normalizeChatText(value) {
   )
     return null;
   return text;
+}
+
+/** @param {unknown} value @returns {value is number | null | undefined} */
+export function validChatReplyTo(value) {
+  return (
+    value === undefined ||
+    value === null ||
+    (Number.isSafeInteger(value) && Number(value) > 0)
+  );
+}
+
+/** @param {string} text @returns {string} */
+export function truncateChatReplyText(text) {
+  const chars = [...text];
+  return chars.length > CHAT_REPLY_SNAPSHOT_LENGTH
+    ? chars.slice(0, CHAT_REPLY_SNAPSHOT_LENGTH).join("")
+    : text;
 }
 
 /** @param {unknown} value @returns {value is string} */
@@ -48,6 +72,7 @@ export function validChatInput(value) {
     !FORBIDDEN_CHARACTERS.test(input.name) &&
     typeof input.text === "string" &&
     normalizeChatText(input.text) === input.text &&
+    validChatReplyTo(input.replyTo) &&
     Number.isSafeInteger(input.sentAt) &&
     Number(input.sentAt) > 0 &&
     Number(input.sentAt) <= 8_640_000_000_000_000
@@ -67,6 +92,21 @@ export function validChatMessage(value) {
     !FORBIDDEN_CHARACTERS.test(message.name) &&
     typeof message.text === "string" &&
     normalizeChatText(message.text) === message.text &&
+    validChatReplyTo(message.replyTo) &&
+    (message.replyName === undefined ||
+      message.replyName === null ||
+      (typeof message.replyName === "string" &&
+        message.replyName.length > 0 &&
+        message.replyName.length <= 160 &&
+        !FORBIDDEN_CHARACTERS.test(message.replyName))) &&
+    (message.replyText === undefined ||
+      message.replyText === null ||
+      (typeof message.replyText === "string" &&
+        [...message.replyText].length > 0 &&
+        [...message.replyText].length <= CHAT_REPLY_SNAPSHOT_LENGTH &&
+        !FORBIDDEN_CHARACTERS.test(
+          message.replyText.replace(/[\n\t]/g, ""),
+        ))) &&
     Number.isSafeInteger(message.sentAt) &&
     Number(message.sentAt) > 0 &&
     Number(message.sentAt) <= 8_640_000_000_000_000
