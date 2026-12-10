@@ -103,6 +103,7 @@ export class BoardChat {
     this.boundSockets = new WeakSet();
     this.generation = 0;
     this.sendGeneration = 0;
+    this.jumpHighlightTimer = /** @type {number | null} */ (null);
     this.toggle = /** @type {HTMLButtonElement} */ (
       document.getElementById("boardChatToggle")
     );
@@ -331,6 +332,71 @@ export class BoardChat {
     this.input.focus({ preventScroll: true });
   }
 
+  /** Wait until no history load is in flight, including one started by
+   * the near-top auto-loader, so a jump never races a page load.
+   * @returns {Promise<void>} */
+  waitForHistoryIdle() {
+    if (!this.loading) return Promise.resolve();
+    return new Promise((resolve) => {
+      const check = () => {
+        if (!this.loading) resolve();
+        else window.setTimeout(check, 50);
+      };
+      window.setTimeout(check, 50);
+    });
+  }
+
+  /** @param {number} parentId */
+  async jumpToParent(parentId) {
+    if (this.deletedIds.has(parentId)) return;
+    // Load older pages until the parent appears or history runs out.
+    // The auto-loader may start loads of its own; wait each one out
+    // instead of calling loadHistory while one is in flight (it no-ops).
+    // nextBefore strictly decreases on every successful page, so the
+    // guard below is only belt-and-braces against a misbehaving server.
+    let guard = 0;
+    while (
+      !this.messages.has(parentId) &&
+      this.nextBefore !== null &&
+      !this.historyFailed &&
+      guard < 1000
+    ) {
+      guard++;
+      await this.waitForHistoryIdle();
+      if (
+        this.messages.has(parentId) ||
+        this.nextBefore === null ||
+        this.historyFailed
+      )
+        break;
+      await this.loadHistory(this.nextBefore);
+    }
+    await this.waitForHistoryIdle();
+    const row = this.list.querySelector(`[data-message-id="${parentId}"]`);
+    if (!(row instanceof HTMLElement)) {
+      // A failed load already reported itself via showStatus; do not
+      // overwrite it with a not-found message.
+      if (this.historyFailed) return;
+      if (this.nextBefore === null) {
+        // History is exhausted, so the parent is gone (deleted before
+        // this session loaded it). Remember that so its quote renders
+        // as deleted and non-interactive from now on.
+        this.deletedIds.add(parentId);
+        this.render();
+      }
+      this.showStatus("chat_parent_not_found");
+      return;
+    }
+    this.showStatus("");
+    row.scrollIntoView({ block: "center" });
+    if (this.jumpHighlightTimer) window.clearTimeout(this.jumpHighlightTimer);
+    row.classList.add("board-chat-message-jump-target");
+    this.jumpHighlightTimer = window.setTimeout(() => {
+      row.classList.remove("board-chat-message-jump-target");
+      this.jumpHighlightTimer = null;
+    }, 1500);
+  }
+
   syncConnection() {
     const Tools = this.getTools();
     const ready =
@@ -452,11 +518,31 @@ export class BoardChat {
     // A quote of the parent: live data when the parent is on this page, the
     // snapshot saved at send time when it is not, and a deleted marker when
     // the parent was removed. Replies are never cascade-deleted.
+    // The quote is a real button that jumps to the parent message. It
+    // stays tappable when the parent is merely off-page (the jump loads
+    // older history first); it is disabled only when the parent was
+    // deleted in this session, the one case where jumping is impossible.
+    // The deleted marker is shown whenever the parent is not in the
+    // loaded page — including a merely unloaded parent after a reload,
+    // where the client cannot tell deleted from unloaded until a jump
+    // exhausts history.
     if (message.replyTo) {
       row.classList.add("board-chat-message-reply");
-      const parent = this.messages.get(message.replyTo);
-      const quote = document.createElement("blockquote");
+      const parentId = message.replyTo;
+      const parent = this.messages.get(parentId);
+      const quote = document.createElement("button");
+      quote.type = "button";
       quote.className = "board-chat-quote";
+      const quoteName = parent?.name ?? message.replyName ?? "";
+      quote.setAttribute(
+        "aria-label",
+        this.getTools().i18n.format("chat_quote_jump_to_parent", {
+          name: quoteName,
+        }),
+      );
+      quote.title = this.getTools().i18n.format("chat_quote_jump_to_parent", {
+        name: quoteName,
+      });
       if (parent) {
         const name = document.createElement("bdi");
         name.textContent = parent.name;
@@ -477,6 +563,14 @@ export class BoardChat {
         deleted.className = "board-chat-quote-deleted";
         deleted.textContent = this.getTools().i18n.t("chat_reply_deleted");
         quote.append(deleted);
+      }
+      if (this.deletedIds.has(parentId)) {
+        quote.disabled = true;
+        quote.setAttribute("aria-disabled", "true");
+      } else {
+        quote.addEventListener("click", () => {
+          void this.jumpToParent(parentId);
+        });
       }
       row.append(quote);
     }

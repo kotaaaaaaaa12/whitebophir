@@ -1868,15 +1868,34 @@ text {
 }
 /* Replies render as their own flat chronological message (LINE-style
    quote-reply): the quoted parent sits inside the reply's own bubble,
-   so there is no nesting or indentation under the parent. */
-.board-chat-quote {
+   so there is no nesting or indentation under the parent. The quote is
+   a button that jumps to the parent message; a deleted parent's quote
+   is disabled instead, and the row a jump lands on is briefly
+   highlighted with the pale accent below. */
+.board-chat-panel button.board-chat-quote {
+  display: block;
+  width: 100%;
   margin: 0 0 4px;
   padding: 4px 6px;
+  border: none;
   border-radius: 2px;
   background: #f3f4f6;
   color: #667085;
   font-size: 11px;
+  text-align: left;
+  cursor: pointer;
   overflow-wrap: anywhere;
+}
+.board-chat-panel button.board-chat-quote:not(:disabled):hover {
+  background: #e5e7eb;
+}
+.board-chat-panel button.board-chat-quote:disabled {
+  cursor: default;
+  opacity: 1;
+}
+.board-chat-messages li.board-chat-message-jump-target {
+  background: #eef4f4;
+  transition: background 0.3s;
 }
 .board-chat-quote bdi {
   font-weight: 600;

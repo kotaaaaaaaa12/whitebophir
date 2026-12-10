@@ -134,6 +134,83 @@ test("board chat replies quote in their own bubble, flatten a reply to a reply a
   await expect(panel.locator("li p").last()).toHaveText("grandchild reply");
 });
 
+test("board chat quote tap jumps to its parent, loading older history first", async ({
+  boardPage,
+  page,
+}) => {
+  await boardPage.gotoBoard("chat-quote-jump");
+  await boardPage.waitForSocketConnected();
+  // Fabricate paged history like the pagination test: the first page
+  // holds the reply but not its parent; the parent is on the older page.
+  await page.evaluate(() => {
+    const socket = window.WBOApp.connection.socket;
+    if (!socket) throw new Error("Socket is missing");
+    const emit = socket.emit.bind(socket);
+    socket.emit = ((event: string, ...args: unknown[]) => {
+      if (event === "chat_history") {
+        const before = (args[0] as { before?: number }).before ?? null;
+        const respond = args[1] as (result: unknown) => void;
+        const base = { name: "こた", sentAt: 1700000000000 };
+        if (before === null) {
+          const messages = Array.from({ length: 50 }, (_, index) => {
+            const id = 51 + index;
+            return id === 100
+              ? {
+                  ...base,
+                  id,
+                  text: "reply that jumps",
+                  replyTo: 5,
+                  replyName: "こた",
+                  replyText: "parent message",
+                }
+              : { ...base, id, text: `saved ${id}` };
+          });
+          respond({ ok: true, messages, nextBefore: 51, canDelete: false });
+        } else {
+          const messages = Array.from({ length: 50 }, (_, index) => {
+            const id = 1 + index;
+            return id === 5
+              ? { ...base, id, text: "parent message" }
+              : { ...base, id, text: `saved ${id}` };
+          });
+          respond({ ok: true, messages, nextBefore: null, canDelete: false });
+        }
+        return socket;
+      }
+      return emit(event, ...args);
+    }) as typeof socket.emit;
+  });
+  await page.locator("#boardChatToggle").tap();
+  const panel = page.locator("#boardChatPanel");
+  const list = panel.locator(".board-chat-messages");
+  await expect(panel.locator("li")).toHaveCount(50);
+  const quote = panel.locator('li[data-message-id="100"] .board-chat-quote');
+  await expect(quote).toBeEnabled();
+  await expect(quote).toContainText("parent message");
+  await quote.click();
+  // The tap loads the older page, then scrolls to the parent and
+  // highlights it.
+  const parentRow = panel.locator('li[data-message-id="5"]');
+  await expect(panel.locator("li")).toHaveCount(100);
+  await expect(parentRow).toHaveClass(/board-chat-message-jump-target/);
+  await expect
+    .poll(() =>
+      list.evaluate((element) => {
+        const row = element.querySelector('[data-message-id="5"]');
+        if (!row) throw new Error("Parent row disappeared");
+        const listBox = element.getBoundingClientRect();
+        const rowBox = row.getBoundingClientRect();
+        return rowBox.top >= listBox.top && rowBox.bottom <= listBox.bottom;
+      }),
+    )
+    .toBe(true);
+  // Tapping again with the parent already loaded jumps without
+  // loading more history.
+  await quote.click();
+  await expect(panel.locator("li")).toHaveCount(100);
+  await expect(parentRow).toHaveClass(/board-chat-message-jump-target/);
+});
+
 test("chat keyboard preserves focus and board tool, handles composition and multiline, and keeps a failed draft for retry", async ({
   boardPage,
   page,
@@ -763,6 +840,49 @@ adminChatTest(
     await expect(panel.locator(".board-chat-quote")).toContainText(
       "Deleted message",
     );
+  },
+);
+
+adminChatTest(
+  "a deleted parent quote is disabled and does not jump",
+  async ({ boardPage, page, server }) => {
+    await boardPage.gotoBoard("chat-reply-delete-jump");
+    await boardPage.waitForSocketConnected();
+    await page.locator("#boardChatToggle").tap();
+    const panel = page.locator("#boardChatPanel");
+    const input = page.locator("#boardChatInput");
+    await input.fill("parent to remove");
+    await input.press("Enter");
+    await expect(panel.locator("li")).toHaveCount(1);
+    await panel.locator("li").first().locator(".board-chat-reply").click();
+    await input.fill("reply that stays");
+    await input.press("Enter");
+    await expect(panel.locator("li")).toHaveCount(2);
+    const login = await page.request.post(`${server.serverUrl}/api/admin`, {
+      headers: { "x-wbo-admin": "1" },
+      data: { password: "chat-browser-password" },
+    });
+    expect(login.status()).toBe(200);
+    await page.reload();
+    await boardPage.waitForSocketConnected();
+    await page.locator("#boardChatToggle").tap();
+    const trash = page.locator(".board-chat-delete").first();
+    await expect(trash).toBeVisible();
+    await trash.tap();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText("parent to remove");
+    await dialog
+      .getByRole("button", { name: "Delete message", exact: true })
+      .tap();
+    await expect(panel.locator("li")).toHaveCount(1);
+    const quote = panel.locator(".board-chat-quote");
+    await expect(quote).toContainText("Deleted message");
+    await expect(quote).toBeDisabled();
+    await expect(quote).toHaveAttribute("aria-disabled", "true");
+    // Even a forced tap on the disabled quote jumps nowhere.
+    await quote.click({ force: true });
+    await expect(panel.locator("li")).toHaveCount(1);
+    await expect(panel.locator('[role="status"]')).toBeEmpty();
   },
 );
 

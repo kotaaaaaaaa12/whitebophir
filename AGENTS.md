@@ -422,7 +422,18 @@ chronological (LINE-style quote-reply): a reply is its own new message in
 id order, with the quoted parent rendered inside its bubble by
 `createRow` — never nested under the parent. The reply and delete buttons
 are inline SVG icons built by `createChatSvgIcon` (same 16px / 1.5-stroke
-style); no emoji or text glyphs. The server rejects an unknown or
+style); no emoji or text glyphs. The quote inside a reply is itself a
+button (`chat_quote_jump_to_parent` aria-label) that jumps to the parent:
+`jumpToParent` loads older history pages first when the parent is
+off-page, then scrolls the parent row into view and highlights it for
+~1.5s (`board-chat-message-jump-target`). When history is exhausted
+without finding the parent, it reports `chat_parent_not_found` and
+remembers the parent as deleted (`deletedIds`), so its quote renders
+disabled from then on. A parent deleted in this session has its quote
+disabled (`disabled` + `aria-disabled`) and never attempts a jump. The
+deleted marker is shown whenever the parent is not in the loaded page,
+including a merely unloaded parent after a reload — the client cannot
+tell deleted from unloaded until a jump exhausts history. The server rejects an unknown or
 deleted parent with `chat_invalid`. Each reply stores a quote snapshot taken
 from the stored root at send time — `reply_name` and `reply_text`, truncated
 to `CHAT_REPLY_SNAPSHOT_LENGTH` (120 code points, see
