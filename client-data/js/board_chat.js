@@ -53,6 +53,31 @@ function validPage(result) {
   );
 }
 
+/** @param {string[]} paths */
+function createChatSvgIcon(paths) {
+  // Same inline-SVG style as the board toolbar icons: 16px, currentColor,
+  // 1.5 stroke. No emoji or text glyphs — the icon must read the same as
+  // the delete button next to it.
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.5");
+  for (const d of paths) {
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", d);
+    svg.append(path);
+  }
+  return svg;
+}
+
+const CHAT_ICON_CLOSE = ["M6 6l12 12M18 6L6 18"];
+const CHAT_ICON_REPLY = ["M9 14 4 9l5-5", "M4 9h10.5a5.5 5.5 0 0 1 0 11H11"];
+const CHAT_ICON_DELETE = ["M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"];
+
 export class BoardChat {
   /** @param {() => AppToolsState} getTools */
   constructor(getTools) {
@@ -93,7 +118,7 @@ export class BoardChat {
     title.textContent = getTools().i18n.t("chat_title");
     const close = document.createElement("button");
     close.type = "button";
-    close.textContent = "×";
+    close.append(createChatSvgIcon(CHAT_ICON_CLOSE));
     close.setAttribute("aria-label", getTools().i18n.t("chat_close"));
     close.addEventListener("click", () => {
       this.close();
@@ -131,7 +156,7 @@ export class BoardChat {
     this.replyStripText.dir = "auto";
     const replyCancel = document.createElement("button");
     replyCancel.type = "button";
-    replyCancel.textContent = "×";
+    replyCancel.append(createChatSvgIcon(CHAT_ICON_CLOSE));
     replyCancel.setAttribute(
       "aria-label",
       getTools().i18n.t("chat_reply_cancel"),
@@ -474,7 +499,7 @@ export class BoardChat {
     const reply = document.createElement("button");
     reply.type = "button";
     reply.className = "board-chat-reply";
-    reply.textContent = "↩";
+    reply.append(createChatSvgIcon(CHAT_ICON_REPLY));
     reply.setAttribute("aria-label", this.getTools().i18n.t("chat_reply"));
     reply.title = this.getTools().i18n.t("chat_reply");
     reply.addEventListener("click", () => {
@@ -489,24 +514,7 @@ export class BoardChat {
       button.setAttribute("aria-label", this.getTools().i18n.t("chat_delete"));
       button.title = this.getTools().i18n.t("chat_delete");
       button.disabled = this.pendingDeletes.has(message.id);
-      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-      svg.setAttribute("viewBox", "0 0 24 24");
-      svg.setAttribute("width", "16");
-      svg.setAttribute("height", "16");
-      svg.setAttribute("aria-hidden", "true");
-      svg.setAttribute("fill", "none");
-      svg.setAttribute("stroke", "currentColor");
-      svg.setAttribute("stroke-width", "1.5");
-      const path = document.createElementNS(
-        "http://www.w3.org/2000/svg",
-        "path",
-      );
-      path.setAttribute(
-        "d",
-        "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7",
-      );
-      svg.append(path);
-      button.append(svg);
+      button.append(createChatSvgIcon(CHAT_ICON_DELETE));
       button.addEventListener("click", () => {
         void this.deleteMessage(message);
       });
@@ -518,23 +526,10 @@ export class BoardChat {
   render() {
     const fragment = document.createDocumentFragment();
     const ordered = [...this.messages.values()].sort((a, b) => a.id - b.id);
-    // Group each reply directly under its top-level parent; a reply whose
-    // parent is not on the current page keeps its id order as an orphan.
-    const children = new Map();
-    const roots = [];
-    for (const message of ordered) {
-      const parent = message.replyTo && this.messages.get(message.replyTo);
-      if (parent && !parent.replyTo) {
-        const siblings = children.get(parent.id) || [];
-        siblings.push(message);
-        children.set(parent.id, siblings);
-      } else roots.push(message);
-    }
-    for (const root of roots) {
-      fragment.append(this.createRow(root));
-      for (const child of children.get(root.id) || [])
-        fragment.append(this.createRow(child));
-    }
+    // Flat chronological order (LINE-style quote-reply): a reply is its
+    // own new message in time order, with the quoted parent rendered
+    // inside its bubble by createRow — never nested under the parent.
+    for (const message of ordered) fragment.append(this.createRow(message));
     this.list.replaceChildren(fragment);
   }
 

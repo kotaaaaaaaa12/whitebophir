@@ -417,7 +417,12 @@ delayed retry cannot resurrect a removed message. The Cloudflare mirror in
 Replies use `replyTo`, the parent chat message numeric id, nullable. Threads
 are single-level only: replying to a reply is flattened to the thread root,
 on the server (local store and cloud `POST` both resolve the root) and in
-the client (`startReply` targets the root). The server rejects an unknown or
+the client (`startReply` targets the root). Rendering is flat and
+chronological (LINE-style quote-reply): a reply is its own new message in
+id order, with the quoted parent rendered inside its bubble by
+`createRow` — never nested under the parent. The reply and delete buttons
+are inline SVG icons built by `createChatSvgIcon` (same 16px / 1.5-stroke
+style); no emoji or text glyphs. The server rejects an unknown or
 deleted parent with `chat_invalid`. Each reply stores a quote snapshot taken
 from the stored root at send time — `reply_name` and `reply_text`, truncated
 to `CHAT_REPLY_SNAPSHOT_LENGTH` (120 code points, see
@@ -549,6 +554,12 @@ write, and replay modules).
   buttons in [board.html](./client-data/board.html) are disabled when their
   stack is empty or the user cannot edit. Plain `z` still switches to the
   zoom tool: `addToolShortcut` ignores modifier combinations.
+- The history buttons live in `#menu`, which sets `pointer-events: none` on
+  `:focus-within` for coarse pointers (`@media (hover: none), (pointer:
+  coarse)`). Like `#menu .tool`, `.history-button` must keep
+  `pointer-events: auto`, or a tap's pointerup lands on the board canvas
+  instead of the button and no click ever fires — on touch devices the
+  buttons look enabled but undo/redo silently do nothing.
 
 ## hot paths
 

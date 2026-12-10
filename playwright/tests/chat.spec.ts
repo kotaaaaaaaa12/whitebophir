@@ -58,7 +58,7 @@ test("chat sits under people, shares literal messages only with its board and re
   }
 });
 
-test("board chat replies nest under their parent, quote it, flatten a reply to a reply and survive reload", async ({
+test("board chat replies quote in their own bubble, flatten a reply to a reply and survive reload", async ({
   boardPage,
   page,
 }) => {
@@ -87,13 +87,35 @@ test("board chat replies nest under their parent, quote it, flatten a reply to a
     "parent message",
   );
   await expect(replyRow.locator("p")).toHaveText("child reply");
+  // The reply button is an inline SVG icon like the delete button, not a
+  // text glyph; the quote sits inside the reply's own bubble.
+  await expect(replyRow.locator(".board-chat-reply svg")).toHaveCount(1);
+  await expect(replyRow.locator(".board-chat-reply")).not.toContainText("↩");
+  // A reply is a new chronological message, not nested under its parent:
+  // a later top-level message sent before the reply stays before it.
+  await input.fill("later message");
+  await input.press("Enter");
+  await expect(panel.locator("li")).toHaveCount(3);
+  await expect(panel.locator("li p").nth(2)).toHaveText("later message");
+  await panel.locator("li").first().locator(".board-chat-reply").click();
+  await expect(strip).toContainText("Replying to こた: parent message");
+  await input.fill("second reply");
+  await input.press("Enter");
+  await expect(panel.locator("li")).toHaveCount(4);
+  await expect(panel.locator("li p").last()).toHaveText("second reply");
+  await expect(
+    panel
+      .locator("li.board-chat-message-reply")
+      .last()
+      .locator(".board-chat-quote"),
+  ).toContainText("parent message");
   // Replying to a reply targets the thread root, so it stays one level deep.
-  await replyRow.locator(".board-chat-reply").click();
+  await replyRow.first().locator(".board-chat-reply").click();
   await expect(strip).toContainText("Replying to こた: parent message");
   await input.fill("grandchild reply");
   await input.press("Enter");
-  await expect(panel.locator("li")).toHaveCount(3);
-  await expect(panel.locator("li.board-chat-message-reply")).toHaveCount(2);
+  await expect(panel.locator("li")).toHaveCount(5);
+  await expect(panel.locator("li.board-chat-message-reply")).toHaveCount(3);
   await expect(panel.locator("li p").last()).toHaveText("grandchild reply");
   // Escape cancels a reply in progress without closing the panel.
   await panel.locator("li").first().locator(".board-chat-reply").click();
@@ -104,11 +126,12 @@ test("board chat replies nest under their parent, quote it, flatten a reply to a
   await page.reload();
   await boardPage.waitForSocketConnected();
   await page.locator("#boardChatToggle").tap();
-  await expect(panel.locator("li")).toHaveCount(3);
-  await expect(panel.locator("li.board-chat-message-reply")).toHaveCount(2);
+  await expect(panel.locator("li")).toHaveCount(5);
+  await expect(panel.locator("li.board-chat-message-reply")).toHaveCount(3);
   await expect(
     panel.locator("li.board-chat-message-reply .board-chat-quote").first(),
   ).toContainText("parent message");
+  await expect(panel.locator("li p").last()).toHaveText("grandchild reply");
 });
 
 test("chat keyboard preserves focus and board tool, handles composition and multiline, and keeps a failed draft for retry", async ({

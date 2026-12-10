@@ -1268,6 +1268,11 @@ select {
   box-shadow: var(--board-control-shadow);
   color: #111827;
   cursor: pointer;
+  /* Like #menu .tool, history buttons must stay hit-testable on coarse
+     pointers: #menu:focus-within sets pointer-events: none on the whole
+     menu, and without this the undo/redo tap lands on the board canvas
+     instead of the button, so no click ever fires. */
+  pointer-events: auto;
 }
 
 .history-button:not(:disabled):hover {
@@ -1847,8 +1852,12 @@ text {
   justify-content: center;
   align-items: center;
 }
-.board-chat-delete svg {
+.board-chat-delete svg,
+.board-chat-reply svg,
+.board-chat-panel header button svg,
+.board-chat-reply-strip button svg {
   pointer-events: none;
+  display: block;
 }
 .board-chat-messages li.board-chat-message-replyable {
   position: relative;
@@ -1857,11 +1866,9 @@ text {
 .board-chat-messages li.board-chat-message-manageable {
   padding-right: 64px;
 }
-.board-chat-messages li.board-chat-message-reply {
-  margin-inline-start: 16px;
-  padding-inline-start: 8px;
-  border-inline-start: 2px solid #d9dde3;
-}
+/* Replies render as their own flat chronological message (LINE-style
+   quote-reply): the quoted parent sits inside the reply's own bubble,
+   so there is no nesting or indentation under the parent. */
 .board-chat-quote {
   margin: 0 0 4px;
   padding: 4px 6px;
